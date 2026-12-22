@@ -1,0 +1,372 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Cairo", "IBM Plex Sans Arabic", system-ui, sans-serif;
+  --font-sans: "IBM Plex Sans Arabic", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+
+  /* Royal Midnight Navy palette extracted from the adopted logo */
+  --color-navy-950: #07111c;
+  --color-navy-900: #0c1a2a;
+  --color-navy-850: #102338;
+  --color-navy-800: #17304c;
+  --color-navy-700: #214266;
+  --color-navy-600: #33587e;
+
+  /* Brushed Champagne Gold palette extracted from the adopted logo */
+  --color-gold-50: #fdfaf0;
+  --color-gold-100: #f9f1d2;
+  --color-gold-200: #f1de9b;
+  --color-gold-300: #e7c96a;
+  --color-gold-400: #dab64b;
+  --color-gold-500: #c9a23f;
+  --color-gold-600: #aa8426;
+  --color-gold-700: #876619;
+  --color-gold-800: #664c11;
+}
+
+@layer base {
+  html, body, #root {
+    width: 100%;
+    min-height: 100%;
+    min-height: 100dvh;
+    margin: 0;
+    padding: 0;
+    overflow-x: clip;
+  }
+
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--font-display);
+  }
+
+  input, select, textarea, button {
+    font-family: inherit;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Signature Midnight Navy subtle atmospheric backdrop matching the logo */
+.dark body {
+  background-image:
+    radial-gradient(ellipse 80% 45% at 15% -10%, rgba(201, 162, 63, 0.08), transparent 60%),
+    radial-gradient(ellipse 70% 50% at 90% 10%, rgba(33, 66, 102, 0.28), transparent 65%);
+  background-attachment: fixed;
+}
+
+/* Refined live motion & tactile interaction system */
+@keyframes viewEnter {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes modalEnter {
+  from {
+    opacity: 0;
+    transform: translateY(12px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes backdropEnter {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes drawerEnterRtl {
+  from {
+    opacity: 0.7;
+    transform: translateX(100%);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes toastEnter {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes toastProgress {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+@keyframes softPulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.92);
+  }
+}
+
+.animate-view-enter {
+  animation: viewEnter 0.26s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-modal-enter {
+  animation: modalEnter 0.22s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-backdrop-enter {
+  animation: backdropEnter 0.18s ease-out both;
+}
+
+.animate-drawer-enter {
+  animation: drawerEnterRtl 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-toast-enter {
+  animation: toastEnter 0.26s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-toast-progress {
+  transform-origin: right center;
+  animation: toastProgress 3.6s linear both;
+}
+
+.animate-soft-pulse {
+  animation: softPulse 2.4s ease-in-out infinite;
+}
+
+.interactive-card {
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 0.2s ease,
+    box-shadow 0.2s ease;
+}
+
+.interactive-card:hover {
+  border-color: rgba(201, 162, 63, 0.4);
+  box-shadow: 0 10px 28px -18px rgba(7, 17, 28, 0.35);
+}
+
+.dark .interactive-card:hover {
+  border-color: rgba(201, 162, 63, 0.38);
+  box-shadow: 0 12px 30px -18px rgba(0, 0, 0, 0.65);
+}
+
+.btn-press {
+  transition: transform 0.14s cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 0.16s ease,
+    border-color 0.16s ease,
+    color 0.16s ease,
+    box-shadow 0.16s ease;
+}
+
+.btn-press:active {
+  transform: scale(0.97);
+}
+
+/* Motivational dashboard micro-interactions */
+@keyframes floatGentle {
+  0%, 100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-3px);
+  }
+}
+
+@keyframes goldSheen {
+  0% {
+    transform: translateX(120%) skewX(-18deg);
+  }
+  100% {
+    transform: translateX(-180%) skewX(-18deg);
+  }
+}
+
+@keyframes ringGlow {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 0.45;
+  }
+  50% {
+    transform: scale(1.18);
+    opacity: 0.1;
+  }
+}
+
+@keyframes ambientGlow {
+  0%, 100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 0.9;
+  }
+}
+
+@keyframes staggerRise {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes tipFade {
+  from {
+    opacity: 0;
+    transform: translateX(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.animate-float-gentle {
+  animation: floatGentle 3.2s ease-in-out infinite;
+}
+
+.animate-ring-glow {
+  animation: ringGlow 2.8s ease-in-out infinite;
+}
+
+.animate-ambient-glow {
+  animation: ambientGlow 4.5s ease-in-out infinite;
+}
+
+.animate-tip-fade {
+  animation: tipFade 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.stagger-1 {
+  animation: staggerRise 0.34s cubic-bezier(0.22, 1, 0.36, 1) 0.04s both;
+}
+
+.stagger-2 {
+  animation: staggerRise 0.34s cubic-bezier(0.22, 1, 0.36, 1) 0.09s both;
+}
+
+.stagger-3 {
+  animation: staggerRise 0.34s cubic-bezier(0.22, 1, 0.36, 1) 0.15s both;
+}
+
+.stagger-4 {
+  animation: staggerRise 0.34s cubic-bezier(0.22, 1, 0.36, 1) 0.21s both;
+}
+
+.btn-gold-shimmer {
+  position: relative;
+  overflow: hidden;
+}
+
+.btn-gold-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    rgba(255, 255, 255, 0.38),
+    transparent
+  );
+  transform: translateX(120%) skewX(-18deg);
+  pointer-events: none;
+}
+
+.btn-gold-shimmer:hover::after {
+  animation: goldSheen 0.78s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Official printable account statement styling */
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 14mm;
+  }
+
+  html, body {
+    background: #ffffff !important;
+    background-image: none !important;
+    color: #0c1a2a !important;
+    font-size: 11pt !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-only {
+    display: block !important;
+  }
+
+  .print-surface {
+    background: #ffffff !important;
+    border: 1px solid #cbd5e1 !important;
+    box-shadow: none !important;
+  }
+}
+
+.print-only {
+  display: none;
+}
+
+/* Refined gold-tinted scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(201, 162, 63, 0.32);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(201, 162, 63, 0.55);
+}
