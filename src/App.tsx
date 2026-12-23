@@ -12,6 +12,8 @@ import {
   Plus,
   ReceiptText,
   Settings,
+  ShieldCheck,
+  Store,
   Sun,
   Users,
   X,
@@ -86,7 +88,16 @@ import { ReminderModal, type ReminderModalState } from './components/ReminderMod
 import { ConfirmModal } from './components/ConfirmModal';
 import { ToastContainer, type ToastMessage, type ToastType } from './components/Toast';
 import { LoginView } from './components/LoginView';
+import { SecurityView } from './components/SecurityView';
+import { SecurityPromptModal } from './components/SecurityPromptModal';
 import { loadAppAuthState, logoutApp, type AppAuthState } from './lib/appAuth';
+import {
+  isActionProtected,
+  loadSecurityConfig,
+  saveSecurityConfig,
+  type SecurityAction,
+  type SecurityConfig,
+} from './lib/securityLock';
 import {
   signOutFirebase,
   subscribeToFirebaseAuth,
@@ -131,6 +142,20 @@ export default function App() {
   const [authState, setAuthState] = useState<AppAuthState>(() => loadAppAuthState());
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [firebaseAuthReady, setFirebaseAuthReady] = useState(false);
+
+  const initialScopeKey =
+    authState.sessionRole === 'developer'
+      ? 'developer'
+      : authState.activeMerchantId ?? 'primary';
+  const [securityConfig, setSecurityConfig] = useState<SecurityConfig>(() =>
+    loadSecurityConfig(initialScopeKey),
+  );
+  const [appUnlocked, setAppUnlocked] = useState(false);
+  const [pendingVerification, setPendingVerification] = useState<{
+    title: string;
+    description: string;
+    onVerified: () => void;
+  } | null>(null);
 
   const [activePage, setActivePage] = useState<ActivePage>('dashboard');
   const [selectedContactId, setSelectedContactId] = useState<string | null>(null);
@@ -913,33 +938,51 @@ export default function App() {
     setEditingContact(null);
   };
 
+  const runProtectedAction = useCallback(
+    (action: SecurityAction, title: string, description: string, callback: () => void) => {
+      if (isActionProtected(securityConfig, action)) {
+        setPendingVerification({ title, description, onVerified: callback });
+      } else {
+        callback();
+      }
+    },
+    [securityConfig],
+  );
+
   const handleRequestDeleteContact = (contact: Contact) => {
     if (!database) return;
-    const txCount = database.transactions.filter((tx) => tx.contactId === contact.id).length;
-    setConfirmState({
-      open: true,
-      title: 'حذف الحساب نهائياً',
-      description:
-        txCount > 0
-          ? `هل أنت متأكد من حذف حساب "${contact.name}" وجميع عملياته (${txCount} عملية)؟ سيتم حفظ نقطة استعادة تلقائياً قبل الحذف.`
-          : `هل أنت متأكد من حذف حساب "${contact.name}"؟`,
-      confirmLabel: 'حذف الحساب',
-      variant: 'danger',
-      onConfirm: () => {
-        setConfirmState(null);
-        void (async () => {
-          const snaps = await createSnapshot(database, `قبل حذف حساب: ${contact.name}`);
-          setSnapshots(snaps);
-          await persistDatabase({
-            ...database,
-            contacts: database.contacts.filter((c) => c.id !== contact.id),
-            transactions: database.transactions.filter((tx) => tx.contactId !== contact.id),
-          });
-          setSelectedContactId(null);
-          pushToast('success', `تم حذف حساب "${contact.name}" وحفظ نقطة استعادة.`);
-        })();
+    runProtectedAction(
+      'delete_contact',
+      'التحقق قبل حذف العميل',
+      `أدخل بصمة الإصبع أو كلمة مرور الحماية لحذف حساب "${contact.name}"`,
+      () => {
+        const txCount = database.transactions.filter((tx) => tx.contactId === contact.id).length;
+        setConfirmState({
+          open: true,
+          title: 'حذف الحساب نهائياً',
+          description:
+            txCount > 0
+              ? `هل أنت متأكد من حذف حساب "${contact.name}" وجميع عملياته (${txCount} عملية)؟ سيتم حفظ نقطة استعادة تلقائياً قبل الحذف.`
+              : `هل أنت متأكد من حذف حساب "${contact.name}"؟`,
+          confirmLabel: 'حذف الحساب',
+          variant: 'danger',
+          onConfirm: () => {
+            setConfirmState(null);
+            void (async () => {
+              const snaps = await createSnapshot(database, `قبل حذف حساب: ${contact.name}`);
+              setSnapshots(snaps);
+              await persistDatabase({
+                ...database,
+                contacts: database.contacts.filter((c) => c.id !== contact.id),
+                transactions: database.transactions.filter((tx) => tx.contactId !== contact.id),
+              });
+              setSelectedContactId(null);
+              pushToast('success', `تم حذف حساب "${contact.name}" وحفظ نقطة استعادة.`);
+            })();
+          },
+        });
       },
-    });
+    );
   };
 
   // Transaction CRUD
@@ -1367,6 +1410,46 @@ export default function App() {
     });
   };
 
+  const isDeveloperSession = authState.loggedIn && authState.sessionRole === 'developer';
+
+  const activeMerchant = useMemo(() => {
+    if (!authState.loggedIn || authState.sessionRole !== 'merchant' || !authState.activeMerchantId) {
+      return null;
+    }
+    return authState.merchants.find((m) => m.id === authState.activeMerchantId) ?? null;
+  }, [authState]);
+
+  const effectiveReminderSettings = useMemo(() => {
+    if (!database) return null;
+    const linkedCard =
+      activeMerchant?.mastercardNumber?.trim() || authState.mastercardNumber?.trim() || '';
+    if (!linkedCard) return database.settings;
+    return { ...database.settings, mastercardNumber: linkedCard };
+  }, [database, activeMerchant, authState.mastercardNumber]);
+
+  const securityScopeKey = useMemo(() => {
+    if (authState.sessionRole === 'developer') return 'developer';
+    return authState.activeMerchantId ?? 'primary';
+  }, [authState.sessionRole, authState.activeMerchantId]);
+
+  useEffect(() => {
+    setSecurityConfig(loadSecurityConfig(securityScopeKey));
+  }, [securityScopeKey]);
+
+  const handleUpdateSecurityConfig = useCallback(
+    (next: SecurityConfig) => {
+      const saved = saveSecurityConfig(securityScopeKey, next);
+      setSecurityConfig(saved);
+    },
+    [securityScopeKey],
+  );
+
+  useEffect(() => {
+    if (!isDeveloperSession && activePage === 'settings') {
+      setActivePage('dashboard');
+    }
+  }, [isDeveloperSession, activePage]);
+
   const navItems: { id: ActivePage; label: string; icon: typeof LayoutDashboard; count?: number }[] = [
     { id: 'dashboard', label: 'لوحة التحكم', icon: LayoutDashboard },
     {
@@ -1377,7 +1460,10 @@ export default function App() {
     },
     { id: 'transactions', label: 'سجل العمليات', icon: ReceiptText },
     { id: 'reports', label: 'التقارير والتحليلات', icon: BarChart3 },
-    { id: 'settings', label: 'التخزين والإعدادات', icon: Settings },
+    { id: 'security', label: 'الحماية والأمان', icon: ShieldCheck },
+    ...(isDeveloperSession
+      ? [{ id: 'settings' as const, label: 'التخزين والإعدادات', icon: Settings }]
+      : []),
   ];
 
   if (loading || !database || !firebaseAuthReady) {
@@ -1407,12 +1493,19 @@ export default function App() {
           theme={currentTheme}
           onToggleTheme={handleToggleTheme}
           onAuthChange={setAuthState}
-          onLoginSuccess={(isFirstSetup) => {
+          onLoginSuccess={(isFirstSetup, role, merchantName) => {
+            setAppUnlocked(false);
+            setPendingVerification(null);
+            const cleanName = merchantName?.trim();
             pushToast(
               'success',
-              isFirstSetup
-                ? 'تم حفظ بيانات الدخول داخل التطبيق وتسجيل دخولك بنجاح.'
-                : 'مرحباً بعودتك! تم تسجيل الدخول بنجاح.',
+              role === 'developer'
+                ? 'مرحباً بك في وضع المطور للبرمجيات — واجهة الإعدادات متاحة الآن.'
+                : isFirstSetup
+                  ? 'تم حفظ بيانات الدخول داخل التطبيق وتسجيل دخولك بنجاح.'
+                  : cleanName
+                    ? `مرحباً بعودتك، ${cleanName}! تم تسجيل الدخول بنجاح.`
+                    : 'مرحباً بعودتك! تم تسجيل الدخول بنجاح.',
             );
           }}
           onNotify={(type, message) => pushToast(type, message)}
@@ -1435,6 +1528,11 @@ export default function App() {
             <span className="block font-display font-bold text-[15px] text-navy-900 dark:text-gold-200 whitespace-nowrap leading-tight">
               دفتر الديون الذكي
             </span>
+            {activeMerchant?.name?.trim() && (
+              <span className="block text-[11px] font-medium text-gold-700 dark:text-gold-400 truncate mt-0.5">
+                {activeMerchant.name.trim()}
+              </span>
+            )}
           </div>
         </div>
 
@@ -1480,48 +1578,50 @@ export default function App() {
             تسجيل عملية سريعة
           </button>
 
-          <button
-            type="button"
-            onClick={() => navigate('settings')}
-            className={`w-full flex items-center justify-between px-3.5 py-2 rounded-lg text-xs font-medium transition-colors ${
-              cloudStatus === 'synced'
-                ? 'bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 border border-emerald-200/70 dark:border-emerald-800/60'
-                : cloudStatus === 'syncing' || cloudStatus === 'checking'
-                  ? 'bg-gold-500/15 text-gold-700 dark:text-gold-300 border border-gold-500/30'
-                  : cloudStatus === 'error' || cloudStatus === 'needs_reauth' || cloudStatus === 'offline'
-                    ? 'bg-amber-50/70 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300 border border-amber-200/70 dark:border-amber-800/60'
-                    : 'text-slate-600 dark:text-[#96a7b9] hover:bg-slate-100 dark:hover:bg-navy-800'
-            }`}
-          >
-            <span className="inline-flex items-center gap-2 truncate">
-              {cloudStatus === 'syncing' || cloudStatus === 'checking' ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-              ) : cloudStatus === 'disconnected' || cloudStatus === 'offline' ? (
-                <CloudOff className="w-3.5 h-3.5 shrink-0" />
-              ) : (
-                <Cloud className="w-3.5 h-3.5 shrink-0" />
-              )}
-              <span className="truncate">
-                {cloudStatus === 'synced'
-                  ? autoSyncEnabled && !awaitingInitialChoice
-                    ? `Drive · ${nextSyncSeconds}ث`
-                    : 'Drive متصل'
-                  : cloudStatus === 'syncing'
-                    ? 'جارٍ النسخ...'
-                    : cloudStatus === 'checking'
-                      ? 'فحص Drive...'
-                      : cloudStatus === 'ready'
-                        ? 'تأكيد Drive'
-                        : cloudStatus === 'needs_reauth'
-                          ? 'أعد ربط Drive'
-                          : cloudStatus === 'offline'
-                            ? 'دون إنترنت'
-                            : cloudStatus === 'error'
-                              ? 'خطأ في Drive'
-                              : 'النسخ السحابي'}
+          {isDeveloperSession && (
+            <button
+              type="button"
+              onClick={() => navigate('settings')}
+              className={`w-full flex items-center justify-between px-3.5 py-2 rounded-lg text-xs font-medium transition-colors ${
+                cloudStatus === 'synced'
+                  ? 'bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 border border-emerald-200/70 dark:border-emerald-800/60'
+                  : cloudStatus === 'syncing' || cloudStatus === 'checking'
+                    ? 'bg-gold-500/15 text-gold-700 dark:text-gold-300 border border-gold-500/30'
+                    : cloudStatus === 'error' || cloudStatus === 'needs_reauth' || cloudStatus === 'offline'
+                      ? 'bg-amber-50/70 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300 border border-amber-200/70 dark:border-amber-800/60'
+                      : 'text-slate-600 dark:text-[#96a7b9] hover:bg-slate-100 dark:hover:bg-navy-800'
+              }`}
+            >
+              <span className="inline-flex items-center gap-2 truncate">
+                {cloudStatus === 'syncing' || cloudStatus === 'checking' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                ) : cloudStatus === 'disconnected' || cloudStatus === 'offline' ? (
+                  <CloudOff className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <Cloud className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span className="truncate">
+                  {cloudStatus === 'synced'
+                    ? autoSyncEnabled && !awaitingInitialChoice
+                      ? `Drive · ${nextSyncSeconds}ث`
+                      : 'Drive متصل'
+                    : cloudStatus === 'syncing'
+                      ? 'جارٍ النسخ...'
+                      : cloudStatus === 'checking'
+                        ? 'فحص Drive...'
+                        : cloudStatus === 'ready'
+                          ? 'تأكيد Drive'
+                          : cloudStatus === 'needs_reauth'
+                            ? 'أعد ربط Drive'
+                            : cloudStatus === 'offline'
+                              ? 'دون إنترنت'
+                              : cloudStatus === 'error'
+                                ? 'خطأ في Drive'
+                                : 'النسخ السحابي'}
+                </span>
               </span>
-            </span>
-          </button>
+            </button>
+          )}
 
           <div
             className="grid grid-cols-2 gap-1.5"
@@ -1567,6 +1667,22 @@ export default function App() {
             </span>
           </button>
 
+          {activeMerchant && (
+            <div className="px-3 py-2 rounded-lg bg-[#f7f5ef] dark:bg-navy-850 border border-gold-500/30 flex items-center gap-2 min-w-0">
+              <div className="w-6 h-6 rounded-md bg-gold-500/15 text-gold-700 dark:text-gold-300 flex items-center justify-center shrink-0">
+                <Store className="w-3.5 h-3.5" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-[11px] font-semibold text-navy-900 dark:text-[#f4f1e8] truncate">
+                  {activeMerchant.name || 'حساب التاجر'}
+                </p>
+                <p className="text-[10px] font-mono text-slate-500 dark:text-[#8ea0b3] truncate" dir="ltr">
+                  {activeMerchant.phone}
+                </p>
+              </div>
+            </div>
+          )}
+
           {firebaseUser && (
             <div className="px-3 py-2 rounded-lg bg-[#f7f5ef] dark:bg-navy-850 border border-[#e4decf] dark:border-navy-800 flex items-center gap-2 min-w-0">
               {firebaseUser.photoURL && (
@@ -1593,6 +1709,8 @@ export default function App() {
           <button
             type="button"
             onClick={() => {
+              setAppUnlocked(false);
+              setPendingVerification(null);
               setAuthState((prev) => logoutApp(prev));
               if (firebaseUser) {
                 clearDriveAccessToken();
@@ -1605,6 +1723,10 @@ export default function App() {
             <span>قفل التطبيق / خروج</span>
             <LogOut className="w-3.5 h-3.5" />
           </button>
+
+          <p className="pt-1 text-center text-[10px] font-medium text-slate-400 dark:text-[#6f8399]">
+            تطوير: المطور للبرمجيات
+          </p>
         </div>
       </aside>
 
@@ -1695,6 +1817,21 @@ export default function App() {
                 <span>تبديل المظهر</span>
                 {currentTheme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
               </button>
+              {activeMerchant && (
+                <div className="px-3.5 py-2 rounded-lg bg-[#f7f5ef] dark:bg-navy-850 border border-gold-500/30 flex items-center gap-2.5 min-w-0">
+                  <div className="w-7 h-7 rounded-md bg-gold-500/15 text-gold-700 dark:text-gold-300 flex items-center justify-center shrink-0">
+                    <Store className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-navy-900 dark:text-[#f4f1e8] truncate">
+                      {activeMerchant.name || 'حساب التاجر'}
+                    </p>
+                    <p className="text-[11px] font-mono text-slate-500 dark:text-[#8ea0b3] truncate" dir="ltr">
+                      {activeMerchant.phone}
+                    </p>
+                  </div>
+                </div>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -1730,34 +1867,43 @@ export default function App() {
               <Menu className="w-5 h-5" />
             </button>
             <BrandLogo size="sm" />
-            <span className="font-display font-bold text-base text-navy-900 dark:text-gold-200 truncate">
-              دفتر الديون الذكي
-            </span>
+            <div className="min-w-0">
+              <span className="block font-display font-bold text-sm sm:text-base text-navy-900 dark:text-gold-200 truncate leading-tight">
+                دفتر الديون الذكي
+              </span>
+              {activeMerchant?.name?.trim() && (
+                <span className="block text-[11px] font-medium text-gold-700 dark:text-gold-400 truncate leading-tight">
+                  {activeMerchant.name.trim()}
+                </span>
+              )}
+            </div>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => navigate('settings')}
-              aria-label="حالة المزامنة السحابية"
-              className={`p-2 rounded-lg border transition-colors ${
-                cloudStatus === 'synced'
-                  ? 'bg-emerald-50 dark:bg-emerald-950/35 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
-                  : cloudStatus === 'syncing' || cloudStatus === 'checking'
-                    ? 'bg-gold-500/15 border-gold-500/35 text-gold-700 dark:text-gold-300'
-                    : cloudStatus === 'error' || cloudStatus === 'needs_reauth' || cloudStatus === 'offline'
-                      ? 'bg-amber-50 dark:bg-amber-950/35 border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-300'
-                      : 'border-[#e4decf] dark:border-navy-700 text-slate-500 dark:text-[#96a7b9]'
-              }`}
-            >
-              {cloudStatus === 'syncing' || cloudStatus === 'checking' ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : cloudStatus === 'disconnected' || cloudStatus === 'offline' ? (
-                <CloudOff className="w-4 h-4" />
-              ) : (
-                <Cloud className="w-4 h-4" />
-              )}
-            </button>
+            {isDeveloperSession && (
+              <button
+                type="button"
+                onClick={() => navigate('settings')}
+                aria-label="حالة المزامنة السحابية"
+                className={`p-2 rounded-lg border transition-colors ${
+                  cloudStatus === 'synced'
+                    ? 'bg-emerald-50 dark:bg-emerald-950/35 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                    : cloudStatus === 'syncing' || cloudStatus === 'checking'
+                      ? 'bg-gold-500/15 border-gold-500/35 text-gold-700 dark:text-gold-300'
+                      : cloudStatus === 'error' || cloudStatus === 'needs_reauth' || cloudStatus === 'offline'
+                        ? 'bg-amber-50 dark:bg-amber-950/35 border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-300'
+                        : 'border-[#e4decf] dark:border-navy-700 text-slate-500 dark:text-[#96a7b9]'
+                }`}
+              >
+                {cloudStatus === 'syncing' || cloudStatus === 'checking' ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : cloudStatus === 'disconnected' || cloudStatus === 'offline' ? (
+                  <CloudOff className="w-4 h-4" />
+                ) : (
+                  <Cloud className="w-4 h-4" />
+                )}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setTxModalState({ open: true, type: 'debit', contactId: selectedContactId })}
@@ -1780,10 +1926,17 @@ export default function App() {
               transactions={selectedTransactions}
               settings={database.settings}
               onBack={() => setSelectedContactId(null)}
-              onEditContact={() => {
-                setEditingContact(selectedSummary.contact);
-                setContactModalOpen(true);
-              }}
+              onEditContact={() =>
+                runProtectedAction(
+                  'edit_contact',
+                  'التحقق قبل تعديل العميل',
+                  `أدخل بصمة الإصبع أو كلمة مرور الحماية لتعديل بيانات "${selectedSummary.contact.name}"`,
+                  () => {
+                    setEditingContact(selectedSummary.contact);
+                    setContactModalOpen(true);
+                  },
+                )
+              }
               onDeleteContact={() => handleRequestDeleteContact(selectedSummary.contact)}
               onAddTransaction={(type, defaultAmount, defaultDesc, operationKind) =>
                 setTxModalState({
@@ -1805,6 +1958,7 @@ export default function App() {
               contacts={database.contacts}
               transactions={database.transactions}
               settings={database.settings}
+              merchantName={activeMerchant?.name}
               onAddContact={() => {
                 setEditingContact(null);
                 setContactModalOpen(true);
@@ -1862,7 +2016,25 @@ export default function App() {
                 setActivePage('contacts');
               }}
             />
-          ) : (
+          ) : activePage === 'security' ? (
+            <SecurityView
+              config={securityConfig}
+              merchantName={activeMerchant?.name}
+              onUpdateConfig={handleUpdateSecurityConfig}
+              onRequireVerification={(desc, onVerified) => {
+                setPendingVerification({
+                  title: 'التحقق من الهوية',
+                  description: desc,
+                  onVerified,
+                });
+              }}
+              onLockNow={() => {
+                setAppUnlocked(false);
+                pushToast('info', 'تم قفل التطبيق بالحماية.');
+              }}
+              onNotify={(type, message) => pushToast(type, message)}
+            />
+          ) : isDeveloperSession ? (
             <SettingsBackupView
               database={database}
               diagnostics={diagnostics}
@@ -1892,6 +2064,28 @@ export default function App() {
               onAuthChange={setAuthState}
               onNotify={(type, message) => pushToast(type, message)}
             />
+          ) : (
+            <DashboardView
+              summaries={summaries}
+              contacts={database.contacts}
+              transactions={database.transactions}
+              settings={database.settings}
+              merchantName={activeMerchant?.name}
+              onAddContact={() => {
+                setEditingContact(null);
+                setContactModalOpen(true);
+              }}
+              onAddTransaction={(type = 'debit', contactId) =>
+                setTxModalState({ open: true, type, contactId })
+              }
+              onOpenContact={(id) => {
+                setSelectedContactId(id);
+                setActivePage('contacts');
+              }}
+              onOpenReminder={(s) => setReminderState({ summary: s })}
+              onNavigateContacts={(f) => navigateContactsWithFilter(f)}
+              onNavigateTransactions={() => navigate('transactions')}
+            />
           )}
           </div>
         </main>
@@ -1899,7 +2093,9 @@ export default function App() {
 
       {/* Mobile bottom tab bar */}
       <nav
-        className="no-print lg:hidden fixed bottom-0 inset-x-0 z-20 h-[calc(3.5rem+env(safe-area-inset-bottom))] pb-[env(safe-area-inset-bottom)] bg-white/95 dark:bg-navy-900/95 backdrop-blur border-t border-[#e4decf] dark:border-navy-800 grid grid-cols-5"
+        className={`no-print lg:hidden fixed bottom-0 inset-x-0 z-20 h-[calc(3.5rem+env(safe-area-inset-bottom))] pb-[env(safe-area-inset-bottom)] bg-white/95 dark:bg-navy-900/95 backdrop-blur border-t border-[#e4decf] dark:border-navy-800 grid ${
+          isDeveloperSession ? 'grid-cols-6' : 'grid-cols-5'
+        }`}
         aria-label="التنقل السفلي"
       >
         {navItems.map((item) => {
@@ -1914,13 +2110,17 @@ export default function App() {
                   ? 'العمليات'
                   : item.id === 'reports'
                     ? 'التقارير'
-                    : 'الإعدادات';
+                    : item.id === 'security'
+                      ? 'الحماية'
+                      : 'الإعدادات';
           return (
             <button
               key={item.id}
               type="button"
               onClick={() => navigate(item.id)}
-              className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
+              className={`flex flex-col items-center justify-center gap-0.5 ${
+                isDeveloperSession ? 'text-[10px]' : 'text-[11px]'
+              } font-medium transition-colors ${
                 isActive
                   ? 'text-gold-700 dark:text-gold-300'
                   : 'text-slate-500 dark:text-[#8ea0b3]'
@@ -1968,7 +2168,7 @@ export default function App() {
             ? database.transactions.filter((tx) => tx.contactId === reminderState.summary.contact.id)
             : []
         }
-        settings={database.settings}
+        settings={effectiveReminderSettings ?? database.settings}
         onClose={() => setReminderState(null)}
         onCopied={() => pushToast('success', 'تم نسخ نص الإشعار إلى الحافظة.')}
       />
@@ -1984,6 +2184,43 @@ export default function App() {
           onCancel={() => setConfirmState(null)}
         />
       )}
+
+      <SecurityPromptModal
+        open={isActionProtected(securityConfig, 'app_open') && !appUnlocked}
+        mode="lock"
+        config={securityConfig}
+        title="فتح التطبيق"
+        description="تحقق ببصمة الإصبع أو كلمة مرور الحماية للمتابعة"
+        merchantName={activeMerchant?.name}
+        onSuccess={() => {
+          setAppUnlocked(true);
+          pushToast('success', 'تم التحقق وفتح التطبيق بنجاح.');
+        }}
+        onLogout={() => {
+          setAppUnlocked(false);
+          setPendingVerification(null);
+          setAuthState((prev) => logoutApp(prev));
+          if (firebaseUser) {
+            clearDriveAccessToken();
+            void signOutFirebase().catch(() => {});
+          }
+          pushToast('info', 'تم تسجيل الخروج والعودة إلى شاشة الدخول.');
+        }}
+      />
+
+      <SecurityPromptModal
+        open={Boolean(pendingVerification)}
+        mode="modal"
+        config={securityConfig}
+        title={pendingVerification?.title ?? 'التحقق الأمني'}
+        description={pendingVerification?.description}
+        onSuccess={() => {
+          const action = pendingVerification?.onVerified;
+          setPendingVerification(null);
+          action?.();
+        }}
+        onCancel={() => setPendingVerification(null)}
+      />
 
       <ToastContainer
         toasts={toasts}

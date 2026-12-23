@@ -139,4 +139,5 @@ export type ActivePage =
   | 'contacts'
   | 'transactions'
   | 'reports'
+  | 'security'
   | 'settings';

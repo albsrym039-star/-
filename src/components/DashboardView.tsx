@@ -10,6 +10,7 @@ import {
   Plus,
   RefreshCw,
   Sparkles,
+  Store,
   TrendingUp,
   Trophy,
   UserPlus,
@@ -39,6 +40,7 @@ interface DashboardViewProps {
   contacts: Contact[];
   transactions: LedgerTransaction[];
   settings: LedgerSettings;
+  merchantName?: string | null;
   onAddContact: () => void;
   onAddTransaction: (type?: 'debit' | 'credit', contactId?: string) => void;
   onOpenContact: (contactId: string) => void;
@@ -52,6 +54,7 @@ export function DashboardView({
   contacts,
   transactions,
   settings,
+  merchantName,
   onAddContact,
   onAddTransaction,
   onOpenContact,
@@ -227,11 +230,19 @@ export function DashboardView({
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
           <p className="text-xs font-medium text-gold-700 dark:text-gold-400 mb-1">
-            {greeting} · {settings.ownerName || settings.businessName}
+            {greeting} · {merchantName?.trim() || settings.ownerName || settings.businessName}
           </p>
-          <h1 className="text-2xl font-bold text-navy-900 dark:text-[#f4f1e8] tracking-tight">
-            نظرة عامة على الدفتر
-          </h1>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="text-2xl font-bold text-navy-900 dark:text-[#f4f1e8] tracking-tight">
+              نظرة عامة على الدفتر
+            </h1>
+            {merchantName?.trim() && (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-gold-500/12 border border-gold-500/35 text-xs font-semibold text-gold-800 dark:text-gold-300">
+                <Store className="w-3.5 h-3.5 shrink-0" />
+                {merchantName.trim()}
+              </span>
+            )}
+          </div>
           <p className="inline-flex items-center gap-2 text-sm text-slate-500 dark:text-[#8ea0b3] mt-1">
             <span
               className="w-2 h-2 rounded-full bg-emerald-500 animate-soft-pulse shrink-0"

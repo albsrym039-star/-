@@ -7,7 +7,11 @@ import type {
   StorageDiagnostics,
 } from '../types';
 import { generateId, roundMoney } from './format';
-import { createSampleDatabase, DEFAULT_SETTINGS } from './sampleData';
+import {
+  createSampleDatabase,
+  DEFAULT_SETTINGS,
+  LEGACY_DEFAULT_BUSINESS_NAME,
+} from './sampleData';
 
 const DB_NAME = 'smart_debt_ledger_db';
 const DB_VERSION = 2; // Upgraded to normalized multi-store schema for large-scale capacity
@@ -46,10 +50,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function sanitizeSettings(raw: unknown): LedgerSettings {
   if (!isRecord(raw)) return { ...DEFAULT_SETTINGS };
   return {
-    businessName:
-      typeof raw.businessName === 'string' && raw.businessName.trim()
-        ? raw.businessName.trim().slice(0, 100)
-        : DEFAULT_SETTINGS.businessName,
+    businessName: (() => {
+      const trimmed = typeof raw.businessName === 'string' ? raw.businessName.trim().slice(0, 100) : '';
+      if (!trimmed || trimmed === LEGACY_DEFAULT_BUSINESS_NAME) {
+        return DEFAULT_SETTINGS.businessName;
+      }
+      return trimmed;
+    })(),
     ownerName: typeof raw.ownerName === 'string' ? raw.ownerName.slice(0, 80) : '',
     businessPhone:
       typeof raw.businessPhone === 'string' ? raw.businessPhone.slice(0, 30) : '',

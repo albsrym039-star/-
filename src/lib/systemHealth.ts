@@ -7,7 +7,7 @@ import type {
   PaymentMethod,
 } from '../types';
 import { CURRENCIES, OPERATION_TO_TYPE, roundMoney, todayISO } from './format';
-import { DEFAULT_SETTINGS } from './sampleData';
+import { DEFAULT_SETTINGS, LEGACY_DEFAULT_BUSINESS_NAME } from './sampleData';
 
 export interface SystemHealthReport {
   status: 'healthy' | 'repaired' | 'warning';
@@ -342,10 +342,12 @@ export function autoRepairDatabase(db: LedgerDatabase): {
   // 3. Repair settings & unified templates
   const rawSettings: Partial<LedgerSettings> = db.settings ?? {};
   const matchedCurrency = CURRENCIES.find((c) => c.code === rawSettings.currencyCode);
+  const rawBusinessName =
+    typeof rawSettings.businessName === 'string' ? rawSettings.businessName.trim().slice(0, 100) : '';
   const businessName =
-    typeof rawSettings.businessName === 'string' && rawSettings.businessName.trim()
-      ? rawSettings.businessName.trim().slice(0, 100)
-      : DEFAULT_SETTINGS.businessName;
+    !rawBusinessName || rawBusinessName === LEGACY_DEFAULT_BUSINESS_NAME
+      ? DEFAULT_SETTINGS.businessName
+      : rawBusinessName;
   const currencyCode = matchedCurrency?.code ?? DEFAULT_SETTINGS.currencyCode;
   const currencySymbol =
     typeof rawSettings.currencySymbol === 'string' && rawSettings.currencySymbol.trim()

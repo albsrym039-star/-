@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import {
   Check,
   CheckCircle2,
@@ -8,9 +8,7 @@ import {
   Eye,
   EyeOff,
   KeyRound,
-  Loader2,
   Lock,
-  MessageCircle,
   Moon,
   Phone,
   RefreshCw,
@@ -19,15 +17,15 @@ import {
   X,
 } from 'lucide-react';
 import { BrandLogo } from './BrandLogo';
-import { signInWithFirebaseGoogle } from '../lib/firebase';
+import { WhatsAppChannelButtons } from './WhatsAppChannelButtons';
 import {
   activateLifetimeLicense,
-  buildActivationWhatsAppHref,
   buildActivationWhatsAppMessage,
   developerRegisterAndActivate,
   enterAppWithStoredCredentials,
   loginWithCredentials,
   regenerateLifetimeCode,
+  sanitizeMastercardNumber,
   type AppAuthState,
 } from '../lib/appAuth';
 
@@ -37,7 +35,11 @@ interface LoginViewProps {
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
   onAuthChange: (next: AppAuthState) => void;
-  onLoginSuccess: (isFirstSetup: boolean) => void;
+  onLoginSuccess: (
+    isFirstSetup: boolean,
+    role?: 'merchant' | 'developer',
+    merchantName?: string,
+  ) => void;
   onNotify: (type: 'success' | 'info', message: string) => void;
 }
 
@@ -72,13 +74,23 @@ export function LoginView({
   onLoginSuccess,
   onNotify,
 }: LoginViewProps) {
-  const isFirstSetup = !authState.phone || !authState.password;
+  const isFirstSetup = (!authState.phone || !authState.password) && authState.merchants.length === 0;
+  const hasSavedMerchantLogin =
+    Boolean(authState.rememberedPhone) && Boolean(authState.rememberedPassword);
 
-  const [phone, setPhone] = useState(authState.phone || '');
-  const [password, setPassword] = useState('');
+  const [phone, setPhone] = useState(authState.rememberedPhone || authState.phone || '');
+  const [password, setPassword] = useState(authState.rememberedPassword || '');
   const [showPassword, setShowPassword] = useState(false);
+
+  useEffect(() => {
+    if (authState.rememberedPhone) {
+      setPhone(authState.rememberedPhone);
+    }
+    if (authState.rememberedPassword) {
+      setPassword(authState.rememberedPassword);
+    }
+  }, [authState.rememberedPhone, authState.rememberedPassword]);
   const [formError, setFormError] = useState<string | null>(null);
-  const [isGoogleSigningIn, setIsGoogleSigningIn] = useState(false);
 
   // Lifetime activation modal
   const [lifetimeModalOpen, setLifetimeModalOpen] = useState(false);
@@ -93,6 +105,7 @@ export function LoginView({
   const [devJustActivated, setDevJustActivated] = useState(false);
   const [devPhoneInput, setDevPhoneInput] = useState(authState.phone);
   const [devPasswordInput, setDevPasswordInput] = useState(authState.password);
+  const [devMastercardInput, setDevMastercardInput] = useState(authState.mastercardNumber);
   const [devError, setDevError] = useState<string | null>(null);
 
   const handleSubmit = (e: FormEvent) => {
@@ -104,27 +117,10 @@ export function LoginView({
       return;
     }
     onAuthChange(result.state);
-    onLoginSuccess(Boolean(result.isFirstSetup));
-  };
-
-  const handleFirebaseGoogleSignIn = async () => {
-    setFormError(null);
-    setIsGoogleSigningIn(true);
-    try {
-      await signInWithFirebaseGoogle();
-      onNotify('success', 'تم تسجيل الدخول عبر مصادقة Firebase (Google) بنجاح.');
-    } catch (err) {
-      const code = (err as { code?: string })?.code ?? '';
-      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-        setFormError('تم إغلاق نافذة تسجيل الدخول قبل إكمال العملية.');
-      } else if (code === 'auth/popup-blocked') {
-        setFormError('تم حظر نافذة تسجيل الدخول من المتصفح. يرجى السماح بالنوافذ المنبثقة.');
-      } else {
-        setFormError('تعذر تسجيل الدخول بحساب Google. تأكد من الاتصال بالإنترنت وحاول مجدداً.');
-      }
-    } finally {
-      setIsGoogleSigningIn(false);
-    }
+    const loggedInMerchant = result.state.activeMerchantId
+      ? result.state.merchants.find((m) => m.id === result.state.activeMerchantId)
+      : null;
+    onLoginSuccess(Boolean(result.isFirstSetup), 'merchant', loggedInMerchant?.name);
   };
 
   const handleActivateLifetime = (e: FormEvent) => {
@@ -152,6 +148,7 @@ export function LoginView({
   const handleOpenDevModal = () => {
     setDevPhoneInput(authState.phone);
     setDevPasswordInput(authState.password);
+    setDevMastercardInput(authState.mastercardNumber);
     setDevError(null);
     setDevJustActivated(false);
     setDevEditMode(!authState.phone || !authState.password);
@@ -161,7 +158,12 @@ export function LoginView({
   const handleSaveDevCredentials = async (e: FormEvent) => {
     e.preventDefault();
     setDevError(null);
-    const result = developerRegisterAndActivate(authState, devPhoneInput, devPasswordInput);
+    const result = developerRegisterAndActivate(
+      authState,
+      devPhoneInput,
+      devPasswordInput,
+      devMastercardInput,
+    );
     if (!result.ok) {
       setDevError(result.error ?? 'تعذر حفظ البيانات والتفعيل.');
       return;
@@ -189,7 +191,7 @@ export function LoginView({
     }
     onAuthChange(result.state);
     setDevModalOpen(false);
-    onLoginSuccess(false);
+    onLoginSuccess(false, 'developer');
   };
 
   const handleRegenerateCode = () => {
@@ -207,10 +209,7 @@ export function LoginView({
       />
 
       {/* Top utility bar (theme toggle only) */}
-      <div className="relative z-10 w-full flex items-center justify-between px-4 sm:px-6 pt-[max(1rem,env(safe-area-inset-top))]">
-        <span className="text-xs font-medium text-slate-500 dark:text-[#8ea0b3]">
-          {businessName}
-        </span>
+      <div className="relative z-10 w-full flex items-center justify-end px-4 sm:px-6 pt-[max(1rem,env(safe-area-inset-top))]">
         <button
           type="button"
           onClick={onToggleTheme}
@@ -322,6 +321,12 @@ export function LoginView({
                     {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
                 </div>
+                {hasSavedMerchantLogin && (
+                  <p className="inline-flex items-center gap-1.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400 pt-0.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    بيانات تسجيل الدخول محفوظة تلقائياً داخل التطبيق
+                  </p>
+                )}
               </div>
 
               {formError && (
@@ -340,45 +345,6 @@ export function LoginView({
                 {isFirstSetup ? 'حفظ والدخول إلى التطبيق' : 'تسجيل الدخول'}
               </button>
             </form>
-
-            {/* Firebase Google Authentication */}
-            <div className="space-y-3">
-              <div className="flex items-center gap-3 text-[11px] text-slate-400 dark:text-[#7d92a8]">
-                <span className="h-px flex-1 bg-[#e4decf] dark:bg-navy-800" />
-                <span>أو عبر مصادقة Firebase</span>
-                <span className="h-px flex-1 bg-[#e4decf] dark:bg-navy-800" />
-              </div>
-              <button
-                type="button"
-                disabled={isGoogleSigningIn}
-                onClick={() => void handleFirebaseGoogleSignIn()}
-                className="btn-press w-full inline-flex items-center justify-center gap-2.5 py-2.5 px-4 rounded-xl border border-[#e4decf] dark:border-navy-700 bg-white dark:bg-navy-850 hover:bg-[#f7f5ef] dark:hover:bg-navy-800 hover:border-gold-500/40 text-sm font-semibold text-navy-900 dark:text-[#f4f1e8] disabled:opacity-60 disabled:cursor-not-allowed transition-colors"
-              >
-                {isGoogleSigningIn ? (
-                  <Loader2 className="w-4 h-4 animate-spin text-gold-600 dark:text-gold-400" />
-                ) : (
-                  <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
-                    <path
-                      fill="#4285F4"
-                      d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
-                    />
-                    <path
-                      fill="#34A853"
-                      d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
-                    />
-                    <path
-                      fill="#FBBC05"
-                      d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"
-                    />
-                    <path
-                      fill="#EA4335"
-                      d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"
-                    />
-                  </svg>
-                )}
-                {isGoogleSigningIn ? 'جارٍ تسجيل الدخول...' : 'الدخول بحساب Google'}
-              </button>
-            </div>
 
             {/* Lifetime activation CTA directly below login */}
             <div className="pt-1 border-t border-[#e4decf]/80 dark:border-navy-800">
@@ -419,7 +385,7 @@ export function LoginView({
           className="btn-press inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-[#e4decf] dark:border-navy-800 bg-white/80 dark:bg-navy-900/80 hover:border-gold-500/50 text-xs font-semibold text-slate-600 dark:text-[#9eb0c4] hover:text-gold-700 dark:hover:text-gold-300 transition-colors"
         >
           <Code2 className="w-3.5 h-3.5" />
-          المطور
+          المطور للبرمجيات
         </button>
       </footer>
 
@@ -554,10 +520,10 @@ export function LoginView({
                     id="dev-modal-title"
                     className="text-base font-bold text-navy-900 dark:text-[#f4f1e8]"
                   >
-                    بيانات المطور والدخول
+                    المطور للبرمجيات
                   </h2>
                   <p className="text-[11px] text-slate-500 dark:text-[#8ea0b3]">
-                    عرض بيانات تسجيل الدخول المحفوظة داخل التطبيق
+                    إدارة التفعيل وبيانات تسجيل الدخول
                   </p>
                 </div>
               </div>
@@ -663,6 +629,20 @@ export function LoginView({
                   </div>
 
                   {/* Lifetime code display */}
+                  {authState.mastercardNumber && (
+                    <div className="rounded-xl border border-[#e4decf] dark:border-navy-800 bg-[#faf8f2] dark:bg-navy-950/70 p-3.5 space-y-1">
+                      <span className="text-[11px] font-medium text-slate-500 dark:text-[#8ea0b3]">
+                        رقم الماستر كارد المرتبط بالإشعارات
+                      </span>
+                      <p
+                        dir="ltr"
+                        className="text-sm font-mono font-bold tracking-wider text-emerald-700 dark:text-emerald-300 text-right"
+                      >
+                        {authState.mastercardNumber}
+                      </p>
+                    </div>
+                  )}
+
                   <div className="rounded-xl border border-gold-500/35 bg-gold-500/5 dark:bg-gold-500/10 p-3.5 space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[11px] font-semibold text-gold-800 dark:text-gold-300">
@@ -702,23 +682,12 @@ export function LoginView({
                   <div className="space-y-2 pt-1">
                     {authState.phone && authState.password && (
                       <>
-                        {(() => {
-                          const waHref = buildActivationWhatsAppHref(
-                            authState.phone,
-                            buildActivationWhatsAppMessage(authState, businessName),
-                          );
-                          return waHref ? (
-                            <a
-                              href={waHref}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="btn-press w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-sm shadow-sm"
-                            >
-                              <MessageCircle className="w-4 h-4" />
-                              إرسال معلومات التفعيل عبر واتساب
-                            </a>
-                          ) : null;
-                        })()}
+                        <WhatsAppChannelButtons
+                          phone={authState.phone}
+                          message={buildActivationWhatsAppMessage(authState, businessName)}
+                          channels={authState.whatsappChannels}
+                          fullWidth
+                        />
                         <button
                           type="button"
                           onClick={handleEnterFromDevModal}
@@ -734,6 +703,7 @@ export function LoginView({
                         onClick={() => {
                           setDevPhoneInput(authState.phone);
                           setDevPasswordInput(authState.password);
+                          setDevMastercardInput(authState.mastercardNumber);
                           setDevError(null);
                           setDevJustActivated(false);
                           setDevEditMode(true);
@@ -789,6 +759,36 @@ export function LoginView({
                       onChange={(e) => setDevPasswordInput(e.target.value)}
                       placeholder="كلمة مرور لا تقل عن 4 أحرف"
                       className="w-full rounded-xl border border-[#e4decf] dark:border-navy-700 bg-[#faf8f2] dark:bg-navy-950 px-3.5 py-2.5 text-sm text-right text-navy-900 dark:text-[#f4f1e8] focus:outline-none focus:ring-2 focus:ring-gold-500/40"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <label
+                        htmlFor="dev-mastercard"
+                        className="block text-xs font-semibold text-navy-900 dark:text-[#dfe6ee]"
+                      >
+                        رقم الماستر كارد (10 أرقام)
+                      </label>
+                      <span
+                        className={`text-[10px] font-mono tabular-nums font-semibold ${
+                          devMastercardInput.length === 10
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-slate-500 dark:text-[#8ea0b3]'
+                        }`}
+                      >
+                        {devMastercardInput.length}/10
+                      </span>
+                    </div>
+                    <input
+                      id="dev-mastercard"
+                      type="text"
+                      inputMode="numeric"
+                      dir="ltr"
+                      maxLength={10}
+                      value={devMastercardInput}
+                      onChange={(e) => setDevMastercardInput(sanitizeMastercardNumber(e.target.value))}
+                      placeholder="0000000000"
+                      className="w-full rounded-xl border border-[#e4decf] dark:border-navy-700 bg-[#faf8f2] dark:bg-navy-950 px-3.5 py-2.5 text-sm text-right font-mono tracking-wider text-navy-900 dark:text-[#f4f1e8] focus:outline-none focus:ring-2 focus:ring-gold-500/40"
                     />
                   </div>
                   {devError && (

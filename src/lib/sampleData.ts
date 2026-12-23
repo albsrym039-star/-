@@ -82,8 +82,10 @@ export const DEFAULT_SMS_NEW_DEBT_ON_YOU_TEMPLATE = DEFAULT_NEW_DEBT_ON_YOU_TEMP
 export const LEGACY_DEFAULT_REMINDER_TEMPLATE =
   'السلام عليكم أخي {name}،\nتحية طيبة من {business}.\nنود تذكيركم بأن الرصيد المستحق حالياً هو {balance} {currency}.\nشاكرين لكم حسن تعاونكم.';
 
+export const LEGACY_DEFAULT_BUSINESS_NAME = 'متجر النور التجاري';
+
 export const DEFAULT_SETTINGS: LedgerSettings = {
-  businessName: 'متجر النور التجاري',
+  businessName: 'المطور للبرمجيات',
   ownerName: '',
   businessPhone: '',
   businessAddress: 'الرياض، المملكة العربية السعودية',
