@@ -1,6 +1,5 @@
 import { useMemo, useState } from 'react';
 import { useAnimatedNumber } from '../hooks/useAnimatedNumber';
-import { InstallAppButton } from './InstallAppButton';
 import {
   ArrowDownLeft,
   ArrowUpRight,
@@ -245,7 +244,6 @@ export function DashboardView({
         </div>
 
         <div className="flex items-center gap-2.5 flex-wrap">
-          <InstallAppButton />
           <button
             type="button"
             onClick={onAddContact}

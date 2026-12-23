@@ -1,0 +1,8 @@
+{
+  "appId": "com.smartdebtledger.app",
+  "appName": "دفتر الديون الذكي",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  }
+}

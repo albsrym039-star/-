@@ -85,7 +85,6 @@ import {
 import { ReminderModal, type ReminderModalState } from './components/ReminderModal';
 import { ConfirmModal } from './components/ConfirmModal';
 import { ToastContainer, type ToastMessage, type ToastType } from './components/Toast';
-import { OfflineIndicator } from './components/OfflineIndicator';
 import { LoginView } from './components/LoginView';
 import { loadAppAuthState, logoutApp, type AppAuthState } from './lib/appAuth';
 import {
@@ -1422,7 +1421,6 @@ export default function App() {
           toasts={toasts}
           onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
         />
-        <OfflineIndicator />
       </>
     );
   }
@@ -1991,8 +1989,6 @@ export default function App() {
         toasts={toasts}
         onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
       />
-
-      <OfflineIndicator />
     </div>
   );
 }

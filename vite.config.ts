@@ -3,21 +3,12 @@ import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
-import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
   return {
     plugins: [
       react(),
       tailwindcss(),
-      VitePWA({
-        selfDestroying: true,
-        injectRegister: false,
-        manifest: false,
-        devOptions: {
-          enabled: false,
-        },
-      }),
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.
@@ -47,7 +38,6 @@ export default defineConfig(() => {
         'lucide-react',
         'firebase/app',
         'firebase/auth',
-        'firebase/firestore',
       ],
     },
     resolve: {
