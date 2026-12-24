@@ -1,25 +1,26 @@
 import {createRoot} from 'react-dom/client';
 import App from './App.tsx';
 import {ErrorBoundary} from './components/ErrorBoundary.tsx';
+import {initInstallPrompt} from './lib/installPrompt.ts';
 import './index.css';
 
-// Unregister any previously installed service worker and clear cached app bundles.
-if (typeof window !== 'undefined') {
-  if ('serviceWorker' in navigator) {
+// Capture native beforeinstallprompt immediately before React mounts.
+initInstallPrompt();
+
+// Register minimal zero-cache install-only service worker reliably regardless of load timing.
+if (typeof window !== 'undefined' && 'serviceWorker' in navigator && window.isSecureContext) {
+  const registerInstallSw = () => {
     void navigator.serviceWorker
-      .getRegistrations()
-      .then((registrations) => Promise.all(registrations.map((r) => r.unregister())))
+      .register('/sw.js', {scope: '/', updateViaCache: 'none'})
       .catch(() => {
-        // Ignore cleanup failures in restricted iframe contexts.
+        // Ignore registration failures in restricted iframe/WebView contexts.
       });
-  }
-  if ('caches' in window) {
-    void window.caches
-      .keys()
-      .then((keys) => Promise.all(keys.map((k) => window.caches.delete(k))))
-      .catch(() => {
-        // Ignore cache deletion failures in restricted contexts.
-      });
+  };
+
+  if (document.readyState === 'complete') {
+    registerInstallSw();
+  } else {
+    window.addEventListener('load', registerInstallSw, {once: true});
   }
 }
 

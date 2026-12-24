@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Copy,
   CreditCard,
+  Download,
   Eye,
   EyeOff,
   Globe,
@@ -32,6 +33,7 @@ import {
   sanitizeMastercardNumber,
   toggleMerchantAccountActive,
   toggleWhatsAppChannel,
+  updateApkDownloadUrl,
   type AppAuthState,
   type MerchantAccount,
   type WhatsAppChannelKind,
@@ -102,6 +104,10 @@ export function LifetimeActivationCard({
   const [channelSenderPhone, setChannelSenderPhone] = useState('');
   const [channelPackage, setChannelPackage] = useState('');
   const [channelError, setChannelError] = useState<string | null>(null);
+
+  // Direct APK download link state (shown on LoginView)
+  const [apkUrlInput, setApkUrlInput] = useState(authState.apkDownloadUrl || '');
+  const [apkUrlError, setApkUrlError] = useState<string | null>(null);
 
   const markCopied = (key: string) => {
     setCopiedKey(key);
@@ -227,6 +233,24 @@ export function LifetimeActivationCard({
     const next = deleteWhatsAppChannel(authState, id);
     onAuthChange(next);
     onNotify('info', 'تم حذف قناة الواتساب الإضافية.');
+  };
+
+  const handleSaveApkUrl = (e: FormEvent) => {
+    e.preventDefault();
+    setApkUrlError(null);
+    const res = updateApkDownloadUrl(authState, apkUrlInput);
+    if (!res.ok) {
+      setApkUrlError(res.error ?? 'الرابط غير صالح.');
+      return;
+    }
+    onAuthChange(res.state);
+    setApkUrlInput(res.state.apkDownloadUrl);
+    onNotify(
+      res.state.apkDownloadUrl ? 'success' : 'info',
+      res.state.apkDownloadUrl
+        ? 'تم حفظ رابط ملف APK المباشر وربطه بزر التحميل في شاشة الدخول.'
+        : 'تمت إزالة رابط ملف APK.',
+    );
   };
 
   const lastActivatedMsg = lastActivatedMerchant
@@ -962,6 +986,58 @@ export function LifetimeActivationCard({
             );
           })}
         </div>
+      </section>
+
+      {/* Direct Android APK Download Link Configuration */}
+      <section className="bg-white dark:bg-navy-900 border border-[#e4decf] dark:border-navy-800 rounded-2xl p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-lg bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border border-emerald-500/35 flex items-center justify-center shrink-0">
+              <Download className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="text-base font-bold text-navy-900 dark:text-[#f4f1e8]">
+                رابط تحميل ملف التطبيق (APK) المباشر
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-[#8ea0b3] mt-0.5">
+                ضع رابط ملف APK المرفوع (من GitHub Releases أو Google Drive) ليعمل زر التحميل في شاشة الدخول مباشرةً
+              </p>
+            </div>
+          </div>
+
+          {authState.apkDownloadUrl && (
+            <span className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/35 text-emerald-700 dark:text-emerald-300 whitespace-nowrap self-start sm:self-center">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              مرتبط بشاشة الدخول
+            </span>
+          )}
+        </div>
+
+        <form onSubmit={handleSaveApkUrl} className="space-y-3 pt-2 border-t border-[#ece7da] dark:border-navy-800">
+          <div className="flex flex-col sm:flex-row gap-2.5">
+            <input
+              type="url"
+              dir="ltr"
+              value={apkUrlInput}
+              onChange={(e) => {
+                setApkUrlInput(e.target.value);
+                if (apkUrlError) setApkUrlError(null);
+              }}
+              placeholder="https://example.com/smart-debt-ledger.apk"
+              className="flex-1 rounded-xl border border-[#e4decf] dark:border-navy-700 bg-[#faf8f2] dark:bg-navy-950 px-3.5 py-2.5 text-sm text-right font-mono text-navy-900 dark:text-[#f4f1e8] focus:outline-none focus:ring-2 focus:ring-gold-500/40 focus:border-gold-500"
+            />
+            <button
+              type="submit"
+              className="btn-press inline-flex items-center justify-center gap-1.5 px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5" />
+              حفظ الرابط
+            </button>
+          </div>
+          {apkUrlError && (
+            <p className="text-xs font-medium text-rose-600 dark:text-rose-400">{apkUrlError}</p>
+          )}
+        </form>
       </section>
     </>
   );

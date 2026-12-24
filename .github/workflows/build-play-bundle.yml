@@ -38,7 +38,9 @@ jobs:
         run: npm install --legacy-peer-deps
 
       - name: Build web app
-        run: npm run build
+        run: |
+          npm run build
+          rm -f dist/smart-debt-ledger-full-source.txt dist/smart-debt-ledger-full-source.zip
 
       - name: Install Capacitor Android
         run: npm install --legacy-peer-deps --no-save @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
@@ -108,3 +110,15 @@ jobs:
           name: smart-debt-ledger-play-bundle-aab
           path: android/app/build/outputs/bundle/release/app-release.aab
           if-no-files-found: error
+
+      - name: Write Play Console summary
+        run: |
+          VERSION_NAME="${{ github.event.inputs.version_name || '1.0.0' }}"
+          VERSION_CODE="${{ github.event.inputs.version_code || '1' }}"
+          {
+            echo "### حزمة Google Play جاهزة للتحميل"
+            echo "- **اسم التطبيق:** دفتر الديون الذكي"
+            echo "- **معرّف الحزمة:** \`com.smartdebtledger.app\`"
+            echo "- **الإصدار:** \`${VERSION_NAME}\` (code: \`${VERSION_CODE}\`)"
+            echo "- **الملف الناتج:** \`smart-debt-ledger-play-bundle-aab\` (\`app-release.aab\`)"
+          } >> "$GITHUB_STEP_SUMMARY"

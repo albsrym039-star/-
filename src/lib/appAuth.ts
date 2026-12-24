@@ -35,6 +35,7 @@ export interface AppAuthState {
   activeMerchantId: string | null;
   merchants: MerchantAccount[];
   whatsappChannels: WhatsAppChannel[];
+  apkDownloadUrl: string;
   lifetimeActivated: boolean;
   lifetimeCode: string;
   registeredAt: string | null;
@@ -184,6 +185,7 @@ function createDefaultAuthState(): AppAuthState {
     activeMerchantId: null,
     merchants: [],
     whatsappChannels: createDefaultWhatsAppChannels(),
+    apkDownloadUrl: '',
     lifetimeActivated: false,
     lifetimeCode: generateLifetimeCode(),
     registeredAt: null,
@@ -233,6 +235,8 @@ export function loadAppAuthState(): AppAuthState {
       activeMerchantId: validActiveMerchant ? validActiveMerchant.id : null,
       merchants,
       whatsappChannels: sanitizeWhatsAppChannels(parsed.whatsappChannels),
+      apkDownloadUrl:
+        typeof parsed.apkDownloadUrl === 'string' ? sanitizeApkUrl(parsed.apkDownloadUrl) : '',
       lifetimeActivated: Boolean(parsed.lifetimeActivated),
       lifetimeCode:
         typeof parsed.lifetimeCode === 'string' && parsed.lifetimeCode.trim().length > 0
@@ -866,3 +870,41 @@ export function buildActivationWhatsAppLink(
 
   return { href: webFallback, externalTab: true };
 }
+
+export function sanitizeApkUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+export function updateApkDownloadUrl(
+  current: AppAuthState,
+  rawUrl: string,
+): { ok: boolean; state: AppAuthState; error?: string } {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    const next: AppAuthState = { ...current, apkDownloadUrl: '' };
+    saveAppAuthState(next);
+    return { ok: true, state: next };
+  }
+  const safe = sanitizeApkUrl(trimmed);
+  if (!safe) {
+    return {
+      ok: false,
+      state: current,
+      error: 'يرجى إدخال رابط صحيح يبدأ بـ https:// أو http://',
+    };
+  }
+  const next: AppAuthState = { ...current, apkDownloadUrl: safe };
+  saveAppAuthState(next);
+  return { ok: true, state: next };
+}
+

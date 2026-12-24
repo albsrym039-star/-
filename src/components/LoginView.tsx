@@ -5,6 +5,7 @@ import {
   Code2,
   Copy,
   Crown,
+  Download,
   Eye,
   EyeOff,
   KeyRound,
@@ -17,7 +18,14 @@ import {
   X,
 } from 'lucide-react';
 import { BrandLogo } from './BrandLogo';
+import { InstallAppModal } from './InstallAppModal';
 import { WhatsAppChannelButtons } from './WhatsAppChannelButtons';
+import {
+  getInstallPromptState,
+  subscribeInstallPrompt,
+  triggerDirectInstall,
+  waitForInstallPrompt,
+} from '../lib/installPrompt';
 import {
   activateLifetimeLicense,
   buildActivationWhatsAppMessage,
@@ -96,6 +104,38 @@ export function LoginView({
   const [lifetimeModalOpen, setLifetimeModalOpen] = useState(false);
   const [activationInput, setActivationInput] = useState('');
   const [activationError, setActivationError] = useState<string | null>(null);
+
+  // Install / Download app on device (direct native install prompt when supported)
+  const [installPromptState, setInstallPromptState] = useState(() => getInstallPromptState());
+  const [installModalOpen, setInstallModalOpen] = useState(false);
+  const [isInstalling, setIsInstalling] = useState(false);
+
+  useEffect(() => {
+    return subscribeInstallPrompt((next) => {
+      setInstallPromptState(next);
+    });
+  }, []);
+
+  const handleInstallAppClick = async () => {
+    setIsInstalling(true);
+    let ready = installPromptState.canPromptDirectly;
+    if (!ready && !installPromptState.isInIframe && !installPromptState.isInAppBrowser) {
+      ready = await waitForInstallPrompt(1500);
+    }
+    if (ready) {
+      const outcome = await triggerDirectInstall();
+      setIsInstalling(false);
+      if (outcome === 'accepted') {
+        onNotify('success', 'تم تثبيت التطبيق على جهازك بنجاح!');
+        return;
+      }
+      if (outcome === 'dismissed') {
+        return;
+      }
+    }
+    setIsInstalling(false);
+    setInstallModalOpen(true);
+  };
 
   // Developer modal
   const [devModalOpen, setDevModalOpen] = useState(false);
@@ -346,8 +386,8 @@ export function LoginView({
               </button>
             </form>
 
-            {/* Lifetime activation CTA directly below login */}
-            <div className="pt-1 border-t border-[#e4decf]/80 dark:border-navy-800">
+            {/* Lifetime activation & Install app CTAs directly below login */}
+            <div className="pt-2 border-t border-[#e4decf]/80 dark:border-navy-800 space-y-2.5">
               <button
                 type="button"
                 onClick={() => {
@@ -372,6 +412,44 @@ export function LoginView({
                   </>
                 )}
               </button>
+
+              {installPromptState.isInstalled ? (
+                <div className="w-full inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl text-xs font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/70 dark:border-emerald-800/50">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  التطبيق مثبّت على جهازك
+                </div>
+              ) : installPromptState.canPromptDirectly ? (
+                <button
+                  type="button"
+                  disabled={isInstalling}
+                  onClick={() => void handleInstallAppClick()}
+                  className="btn-press w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl text-sm font-bold border border-emerald-500/60 bg-emerald-600 hover:bg-emerald-500 text-white transition-colors disabled:opacity-60"
+                >
+                  <Download className="w-4 h-4" />
+                  {isInstalling ? 'جاري التثبيت...' : 'تثبيت التطبيق مباشرة على الجهاز'}
+                </button>
+              ) : authState.apkDownloadUrl ? (
+                <a
+                  href={authState.apkDownloadUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  download
+                  className="btn-press w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl text-sm font-semibold border border-emerald-300/80 dark:border-emerald-700/60 bg-emerald-50 dark:bg-emerald-950/35 hover:bg-emerald-100/80 dark:hover:bg-emerald-950/55 text-emerald-800 dark:text-emerald-300 transition-colors"
+                >
+                  <Download className="w-4 h-4" />
+                  تحميل التطبيق على الجهاز (APK)
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  disabled={isInstalling}
+                  onClick={() => void handleInstallAppClick()}
+                  className="btn-press w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl text-sm font-semibold border border-[#d6cfc0] dark:border-navy-700 bg-[#faf8f2] dark:bg-navy-850 hover:border-emerald-500/60 hover:bg-emerald-50/60 dark:hover:bg-emerald-950/30 text-navy-900 dark:text-[#e8e3d5] transition-colors disabled:opacity-60"
+                >
+                  <Download className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                  {isInstalling ? 'جاري تجهيز التثبيت...' : 'تحميل التطبيق على الجهاز'}
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -825,6 +903,13 @@ export function LoginView({
           </div>
         </div>
       )}
+      <InstallAppModal
+        open={installModalOpen}
+        apkDownloadUrl={authState.apkDownloadUrl}
+        onClose={() => setInstallModalOpen(false)}
+        onCopied={() => onNotify('success', 'تم نسخ رابط التطبيق بنجاح.')}
+        onInstalled={() => onNotify('success', 'تم تثبيت التطبيق على جهازك بنجاح!')}
+      />
     </div>
   );
 }
