@@ -29,7 +29,10 @@ import {
   type AppAuthState,
   type DeveloperSecretPayload,
 } from '../lib/appAuth';
-import { DEVELOPER_EMAIL, signInDeveloperWithFirebase } from '../lib/firebase';
+import {
+  getMaskedDeveloperEmail,
+  signInDeveloperWithFirebase,
+} from '../lib/firebase';
 
 interface LoginViewProps {
   authState: AppAuthState;
@@ -234,7 +237,7 @@ export function LoginView({
     setDevBusy(true);
     try {
       try {
-        await signInDeveloperWithFirebase(DEVELOPER_EMAIL, unlockPasswordInput);
+        await signInDeveloperWithFirebase(unlockPasswordInput);
       } catch (error) {
         const nextAttempts = devAttempts + 1;
         setDevAttempts(nextAttempts);
@@ -556,7 +559,7 @@ export function LoginView({
                         dir="ltr"
                         autoComplete="username"
                         placeholder="developer@example.com"
-                        value={DEVELOPER_EMAIL}
+                        value={getMaskedDeveloperEmail()}
                         readOnly
                         className="w-full rounded-xl border border-[#e4decf] dark:border-navy-700 bg-[#faf8f2] dark:bg-navy-950 pr-10 pl-3.5 py-2.5 text-sm text-right font-mono text-navy-900 dark:text-[#f4f1e8]"
                       />

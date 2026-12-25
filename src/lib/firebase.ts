@@ -20,10 +20,24 @@ const developerAuth = getAuth(developerApp);
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
-export const DEVELOPER_EMAIL = 'albsrym039@gmail.com';
+const ENCRYPTED_DEVELOPER_EMAIL = 'OzY4KSgjN2ppYxo9NzszNnQ5NTc=';
+const DEVELOPER_EMAIL_KEY = 0x5a;
+
+export function getDeveloperEmail(): string {
+  const encoded = atob(ENCRYPTED_DEVELOPER_EMAIL);
+  const decoded: string[] = [];
+  for (let index = 0; index < encoded.length; index += 1) {
+    decoded.push(String.fromCharCode(encoded.charCodeAt(index) ^ DEVELOPER_EMAIL_KEY));
+  }
+  return decoded.join('');
+}
+
+export function getMaskedDeveloperEmail(): string {
+  return 'albs•••@gmail.com';
+}
 
 export function isDeveloperFirebaseUser(user: User | null): user is User {
-  return user?.email?.toLowerCase() === DEVELOPER_EMAIL;
+  return user?.email?.toLowerCase() === getDeveloperEmail();
 }
 
 export function subscribeToFirebaseAuth(
@@ -33,18 +47,15 @@ export function subscribeToFirebaseAuth(
 }
 
 export async function signInDeveloperWithFirebase(
-  email: string,
   password: string,
 ): Promise<User> {
-  if (email.trim().toLowerCase() !== DEVELOPER_EMAIL) {
-    throw new Error('هذا الحساب غير مصرح له بدخول واجهة المطور.');
-  }
   if (!password) {
     throw new Error('يرجى إدخال كلمة مرور حساب المطور.');
   }
+  const developerEmail = getDeveloperEmail();
   let result: UserCredential;
   try {
-    result = await signInWithEmailAndPassword(developerAuth, DEVELOPER_EMAIL, password);
+    result = await signInWithEmailAndPassword(developerAuth, developerEmail, password);
   } catch (error) {
     const code =
       typeof error === 'object' && error !== null && 'code' in error &&
