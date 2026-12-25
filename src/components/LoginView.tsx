@@ -9,6 +9,7 @@ import {
   Loader2,
   Lock,
   Mail,
+  MessageCircle,
   Moon,
   Phone,
   RefreshCw,
@@ -82,6 +83,9 @@ export function LoginView({
   const isFirstSetup = authState.merchants.length === 0;
   const hasSavedMerchantLogin =
     Boolean(authState.rememberedPhone) && Boolean(authState.rememberedPassword);
+  const lifetimeActivationWhatsAppUrl =
+    'https://wa.me/9647806781156?text=' +
+    encodeURIComponent('مرحباً، أريد تفعيل نسخة مدى الحياة للتطبيق.');
 
   const [phone, setPhone] = useState(authState.rememberedPhone || '');
   const [password, setPassword] = useState(authState.rememberedPassword || '');
@@ -455,7 +459,16 @@ export function LoginView({
             </form>
 
             {/* Developer button */}
-            <div className="pt-3 border-t border-[#e4decf]/80 dark:border-navy-800">
+            <div className="pt-3 border-t border-[#e4decf]/80 dark:border-navy-800 space-y-2.5">
+              <a
+                href={lifetimeActivationWhatsAppUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="btn-press w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-sm font-bold text-emerald-800 dark:text-emerald-300 transition-colors"
+              >
+                <MessageCircle className="w-4 h-4" />
+                تفعيل نسخة مدى الحياة
+              </a>
               <button
                 type="button"
                 onClick={handleOpenDevModal}
