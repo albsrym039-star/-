@@ -6,7 +6,10 @@ import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
+  const base = process.env.GITHUB_PAGES === 'true' ? '/-/' : '/';
+
   return {
+    base,
     plugins: [
       react(),
       tailwindcss(),
@@ -21,15 +24,15 @@ export default defineConfig(() => {
           'sw-sync.js',
         ],
         manifest: {
-          id: '/',
+          id: base,
           name: 'دفتر الديون الذكي',
           short_name: 'دفتر الديون',
           description:
             'تطبيق متكامل لإدارة الديون والحسابات والعملاء والموردين مع كشوفات حساب وتذكيرات واتساب وحماية بالبصمة ومزامنة سحابية.',
           lang: 'ar',
           dir: 'rtl',
-          start_url: '/',
-          scope: '/',
+          start_url: base,
+          scope: base,
           display: 'standalone',
           display_override: ['standalone', 'minimal-ui'],
           orientation: 'portrait',
@@ -39,19 +42,19 @@ export default defineConfig(() => {
           theme_color: '#07111c',
           icons: [
             {
-              src: '/pwa-192x192.png',
+              src: `${base}pwa-192x192.png`,
               sizes: '192x192',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-512x512.png',
+              src: `${base}pwa-512x512.png`,
               sizes: '512x512',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-maskable-512x512.png',
+              src: `${base}pwa-maskable-512x512.png`,
               sizes: '512x512',
               type: 'image/png',
               purpose: 'maskable',
@@ -62,34 +65,34 @@ export default defineConfig(() => {
               name: 'الحسابات والعملاء',
               short_name: 'الحسابات',
               description: 'فتح قائمة العملاء والموردين',
-              url: '/?page=contacts',
-              icons: [{src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png'}],
+              url: `${base}?page=contacts`,
+              icons: [{src: `${base}pwa-192x192.png`, sizes: '192x192', type: 'image/png'}],
             },
             {
               name: 'سجل العمليات',
               short_name: 'العمليات',
               description: 'عرض جميع عمليات الديون والتسديدات',
-              url: '/?page=transactions',
-              icons: [{src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png'}],
+              url: `${base}?page=transactions`,
+              icons: [{src: `${base}pwa-192x192.png`, sizes: '192x192', type: 'image/png'}],
             },
             {
               name: 'التقارير والتحليلات',
               short_name: 'التقارير',
               description: 'مراجعة الملخص المالي والتقارير',
-              url: '/?page=reports',
-              icons: [{src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png'}],
+              url: `${base}?page=reports`,
+              icons: [{src: `${base}pwa-192x192.png`, sizes: '192x192', type: 'image/png'}],
             },
           ],
         },
         workbox: {
-          importScripts: ['/sw-sync.js'],
+          importScripts: [`${base}sw-sync.js`],
           cleanupOutdatedCaches: true,
           clientsClaim: true,
           skipWaiting: true,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,jpg,webp,woff,woff2,webmanifest}'],
           globIgnores: ['**/smart-debt-ledger-full-source.*', '**/assets/aistudio/**'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
-          navigateFallback: '/index.html',
+          navigateFallback: `${base}index.html`,
           navigateFallbackDenylist: [
             /^\/api\//,
             /^\/sw\.js$/,
@@ -144,7 +147,7 @@ export default defineConfig(() => {
                 if (html.includes('rel="manifest"')) return html;
                 return html.replace(
                   '</head>',
-                  '    <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials" />\n  </head>',
+                  `    <link rel="manifest" href="${base}manifest.webmanifest" crossorigin="use-credentials" />\n  </head>`,
                 );
               },
             },

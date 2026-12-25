@@ -285,8 +285,8 @@ export function LifetimeActivationCard({
     ? buildMerchantWhatsAppMessage(lastActivatedMerchant, businessName)
     : '';
   const standaloneInstallUrl = useMemo(() => {
-    if (typeof window === 'undefined') return '/install.html';
-    const base = `${window.location.origin}/install.html`;
+    if (typeof window === 'undefined') return `${import.meta.env.BASE_URL}install.html`;
+    const base = `${window.location.origin}${import.meta.env.BASE_URL}install.html`;
     if (authState.apkDownloadUrl) {
       return `${base}?apk=${encodeURIComponent(authState.apkDownloadUrl)}`;
     }

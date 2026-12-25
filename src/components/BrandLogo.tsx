@@ -1,4 +1,4 @@
-export const BRAND_LOGO_SRC = '/assets/aistudio/1797449382896_959a4d78.jpg';
+export const BRAND_LOGO_SRC = `${import.meta.env.BASE_URL}assets/aistudio/1797449382896_959a4d78.jpg`;
 
 interface BrandLogoProps {
   size?: 'sm' | 'md' | 'lg' | 'xl';

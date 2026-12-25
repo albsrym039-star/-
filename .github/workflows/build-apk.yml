@@ -36,6 +36,8 @@ jobs:
         run: npm install --legacy-peer-deps
 
       - name: Build web app
+        env:
+          GITHUB_PAGES: 'true'
         run: |
           npm run build
           rm -f dist/smart-debt-ledger-full-source.txt dist/smart-debt-ledger-full-source.zip
