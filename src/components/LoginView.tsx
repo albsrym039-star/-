@@ -8,6 +8,7 @@ import {
   EyeOff,
   Loader2,
   Lock,
+  Mail,
   Moon,
   Phone,
   RefreshCw,
@@ -20,7 +21,6 @@ import { BrandLogo } from './BrandLogo';
 import {
   developerRegisterAndActivateEncrypted,
   enterAppWithStoredCredentials,
-  hasDeveloperAuth,
   loginWithCredentials,
   regenerateLifetimeCode,
   sanitizeMastercardNumber,
@@ -28,6 +28,7 @@ import {
   type AppAuthState,
   type DeveloperSecretPayload,
 } from '../lib/appAuth';
+import { DEVELOPER_EMAIL, signInDeveloperWithFirebase } from '../lib/firebase';
 
 interface LoginViewProps {
   authState: AppAuthState;
@@ -78,8 +79,7 @@ export function LoginView({
   onLoginSuccess,
   onNotify,
 }: LoginViewProps) {
-  const hasDevCreds = hasDeveloperAuth(authState);
-  const isFirstSetup = !hasDevCreds && authState.merchants.length === 0;
+  const isFirstSetup = authState.merchants.length === 0;
   const hasSavedMerchantLogin =
     Boolean(authState.rememberedPhone) && Boolean(authState.rememberedPassword);
 
@@ -102,7 +102,6 @@ export function LoginView({
   const [devModalOpen, setDevModalOpen] = useState(false);
   const [devStage, setDevStage] = useState<'unlock' | 'unlocked' | 'edit'>('unlock');
   const [unlockedDevSession, setUnlockedDevSession] = useState<DeveloperSecretPayload | null>(null);
-  const [unlockPhoneInput, setUnlockPhoneInput] = useState('');
   const [unlockPasswordInput, setUnlockPasswordInput] = useState('');
   const [showUnlockPassword, setShowUnlockPassword] = useState(false);
   const [devBusy, setDevBusy] = useState(false);
@@ -159,7 +158,6 @@ export function LoginView({
   const closeDevModal = () => {
     setDevModalOpen(false);
     setUnlockedDevSession(null);
-    setUnlockPhoneInput('');
     setUnlockPasswordInput('');
     setDevPasswordInput('');
     setDevError(null);
@@ -193,21 +191,6 @@ export function LoginView({
       return;
     }
 
-    // Check encrypted developer credentials if no merchant account matched
-    if (authState.devAuth) {
-      setIsSubmitting(true);
-      try {
-        const devRes = await verifyDeveloperLogin(authState, trimmedPhone, password, 'merchant', true);
-        if (devRes.ok) {
-          onAuthChange(devRes.state);
-          onLoginSuccess(false, 'merchant', undefined, devRes.devSession);
-          return;
-        }
-      } finally {
-        setIsSubmitting(false);
-      }
-    }
-
     setFormError(result.error ?? 'تعذر تسجيل الدخول.');
   };
 
@@ -230,22 +213,14 @@ export function LoginView({
     setDevError(null);
     setDevJustActivated(false);
     setUnlockedDevSession(null);
-    setUnlockPhoneInput('');
     setUnlockPasswordInput('');
     setShowUnlockPassword(false);
     setShowDevEditPassword(false);
-    if (hasDeveloperAuth(authState)) {
-      setDevStage('unlock');
-    } else {
-      setDevPhoneInput('');
-      setDevPasswordInput('');
-      setDevMastercardInput('');
-      setDevStage('edit');
-    }
+    setDevStage('unlock');
     setDevModalOpen(true);
   };
 
-  const verifyDevAndProceed = async (action: 'enter' | 'manage') => {
+  const verifyDevAndProceed = async () => {
     if (devBusy) return;
     if (devLockoutUntil && Date.now() < devLockoutUntil) {
       setDevError(`تم إيقاف المحاولات مؤقتاً لحماية الحساب. انتظر ${devLockRemainingSec} ثانية.`);
@@ -254,37 +229,24 @@ export function LoginView({
     setDevError(null);
     setDevBusy(true);
     try {
-      const result = await verifyDeveloperLogin(
-        authState,
-        unlockPhoneInput,
-        unlockPasswordInput,
-        'developer',
-        action === 'enter',
-      );
-      if (!result.ok || !result.devSession) {
+      try {
+        await signInDeveloperWithFirebase(DEVELOPER_EMAIL, unlockPasswordInput);
+      } catch (error) {
         const nextAttempts = devAttempts + 1;
         setDevAttempts(nextAttempts);
         if (nextAttempts >= MAX_DEV_ATTEMPTS) {
           setDevLockoutUntil(Date.now() + DEV_LOCKOUT_MS);
           setDevError('تم تجاوز عدد المحاولات المسموح بها. يرجى الانتظار 30 ثانية ثم المحاولة.');
         } else {
-          setDevError(result.error ?? 'بيانات المطور غير صحيحة.');
+          setDevError(error instanceof Error ? error.message : 'تعذر تسجيل الدخول بحساب المطور.');
         }
         return;
       }
 
       setDevAttempts(0);
       setDevLockoutUntil(null);
-      onAuthChange(result.state);
-      setUnlockedDevSession(result.devSession);
-
-      if (action === 'enter') {
-        closeDevModal();
-        onLoginSuccess(false, 'developer', undefined, result.devSession);
-      } else {
-        setUnlockPasswordInput('');
-        setDevStage('unlocked');
-      }
+      closeDevModal();
+      onLoginSuccess(false, 'developer');
     } finally {
       setDevBusy(false);
     }
@@ -533,7 +495,7 @@ export function LoginView({
                     المطور للبرمجيات
                   </h2>
                   <p className="text-[11px] text-slate-500 dark:text-[#8ea0b3]">
-                    دخول محمي وتشفير كامل لبيانات المطور
+                    مصادقة Firebase لحساب المطور الثابت
                   </p>
                 </div>
               </div>
@@ -552,45 +514,40 @@ export function LoginView({
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
-                    void verifyDevAndProceed('enter');
+                    void verifyDevAndProceed();
                   }}
                   className="space-y-3.5"
                 >
                   <div className="rounded-xl border border-emerald-300/70 dark:border-emerald-700/60 bg-emerald-50/70 dark:bg-emerald-950/35 px-3.5 py-2.5 flex items-start gap-2.5 text-xs text-emerald-900 dark:text-emerald-200">
                     <Lock className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600 dark:text-emerald-400" />
                     <div className="space-y-0.5 min-w-0">
-                      <p className="font-bold">بيانات المطور مشفّرة ومحميّة</p>
+                      <p className="font-bold">الحساب الثابت محمي عبر Firebase</p>
                       <p className="text-[11px] opacity-90">
-                        أدخل رقم الهاتف وكلمة المرور للتحقق وفك التشفير قبل الدخول أو التعديل.
-                        {maskedDevPhone ? (
-                          <span dir="ltr" className="font-mono font-semibold mr-1">
-                            ({maskedDevPhone})
-                          </span>
-                        ) : null}
+                        أدخل كلمة مرور حساب المطور. تتحقق منها Firebase ولا تُحفظ في التطبيق.
                       </p>
                     </div>
                   </div>
 
                   <div className="space-y-1">
                     <label
-                      htmlFor="dev-unlock-phone"
+                      htmlFor="dev-unlock-email"
                       className="block text-xs font-semibold text-navy-900 dark:text-[#dfe6ee]"
                     >
-                      رقم هاتف المطور
+                      البريد الإلكتروني للمطور
                     </label>
-                    <input
-                      id="dev-unlock-phone"
-                      type="tel"
-                      dir="ltr"
-                      autoComplete="off"
-                      placeholder="07xxxxxxxxx"
-                      value={unlockPhoneInput}
-                      onChange={(e) => {
-                        setUnlockPhoneInput(e.target.value);
-                        if (devError) setDevError(null);
-                      }}
-                      className="w-full rounded-xl border border-[#e4decf] dark:border-navy-700 bg-[#faf8f2] dark:bg-navy-950 px-3.5 py-2.5 text-sm text-right font-mono text-navy-900 dark:text-[#f4f1e8] focus:outline-none focus:ring-2 focus:ring-gold-500/40"
-                    />
+                    <div className="relative">
+                      <Mail className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                      <input
+                        id="dev-unlock-email"
+                        type="email"
+                        dir="ltr"
+                        autoComplete="username"
+                        placeholder="developer@example.com"
+                        value={DEVELOPER_EMAIL}
+                        readOnly
+                        className="w-full rounded-xl border border-[#e4decf] dark:border-navy-700 bg-[#faf8f2] dark:bg-navy-950 pr-10 pl-3.5 py-2.5 text-sm text-right font-mono text-navy-900 dark:text-[#f4f1e8]"
+                      />
+                    </div>
                   </div>
 
                   <div className="space-y-1">
@@ -605,7 +562,7 @@ export function LoginView({
                         id="dev-unlock-password"
                         type={showUnlockPassword ? 'text' : 'password'}
                         dir="ltr"
-                        autoComplete="off"
+                        autoComplete="current-password"
                         placeholder="••••••••"
                         value={unlockPasswordInput}
                         onChange={(e) => {
@@ -654,15 +611,7 @@ export function LoginView({
                         : 'التحقق والدخول إلى التطبيق'}
                     </button>
 
-                    <div className="flex items-center justify-between gap-2">
-                      <button
-                        type="button"
-                        disabled={devBusy || isDevLockedOut}
-                        onClick={() => void verifyDevAndProceed('manage')}
-                        className="btn-press flex-1 py-2.5 px-3 rounded-xl bg-gold-500/15 hover:bg-gold-500/25 border border-gold-500/40 text-xs font-bold text-gold-800 dark:text-gold-300 disabled:opacity-60"
-                      >
-                        فك القفل للإدارة والتعديل
-                      </button>
+                    <div className="flex justify-end">
                       <button
                         type="button"
                         onClick={closeDevModal}

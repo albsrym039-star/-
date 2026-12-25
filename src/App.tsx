@@ -127,6 +127,8 @@ import {
   type SecurityConfig,
 } from './lib/securityLock';
 import {
+  isDeveloperFirebaseUser,
+  signOutDeveloperFirebase,
   signOutFirebase,
   subscribeToFirebaseAuth,
 } from './lib/firebase';
@@ -207,9 +209,9 @@ export default function App() {
   }, [authState]);
 
   const activeScopeKey = useMemo(() => {
-    if (authState.sessionRole === 'developer') return 'developer';
+    if (isDeveloperFirebaseUser(firebaseUser)) return 'developer';
     return authState.activeMerchantId ?? 'primary';
-  }, [authState.sessionRole, authState.activeMerchantId]);
+  }, [authState.activeMerchantId, firebaseUser]);
 
   const activeMerchant = useMemo(() => {
     if (!authState.loggedIn || authState.sessionRole !== 'merchant' || !authState.activeMerchantId) {
@@ -218,7 +220,9 @@ export default function App() {
     return authState.merchants.find((m) => m.id === authState.activeMerchantId) ?? null;
   }, [authState]);
 
-  const isAuthenticated = authState.loggedIn || Boolean(firebaseUser);
+  const isAuthenticated =
+    (authState.loggedIn && authState.sessionRole === 'merchant') ||
+    isDeveloperFirebaseUser(firebaseUser);
 
   const [loginTheme, setLoginTheme] = useState<'dark' | 'light'>(() => {
     try {
@@ -841,14 +845,22 @@ export default function App() {
     [pushToast, refreshDiagnostics, scheduleClientsZipRefresh],
   );
 
-  // Initialize Firebase Authentication listener (local storage only — no Google Cloud Firestore writes)
+  // Only the allowlisted Firebase account may open the developer workspace.
   useEffect(() => {
     const unsubscribe = subscribeToFirebaseAuth((user) => {
-      setFirebaseUser(user);
+      if (user && !isDeveloperFirebaseUser(user)) {
+        setFirebaseUser(null);
+        void signOutDeveloperFirebase().catch((error: unknown) => {
+          recordHandledError('runtime', error);
+          pushToast('error', 'تعذر إنهاء جلسة Firebase غير المصرّح بها.');
+        });
+      } else {
+        setFirebaseUser(user);
+      }
       setFirebaseAuthReady(true);
     });
     return unsubscribe;
-  }, []);
+  }, [pushToast]);
 
   // Initialize Google Drive auth listener
   useEffect(() => {
@@ -2103,7 +2115,7 @@ export default function App() {
     });
   };
 
-  const isDeveloperSession = authState.loggedIn && authState.sessionRole === 'developer';
+  const isDeveloperSession = isDeveloperFirebaseUser(firebaseUser);
 
   const effectiveReminderSettings = useMemo(() => {
     if (!database) return null;
@@ -2139,6 +2151,7 @@ export default function App() {
       setDevSession(null);
       setAuthState((prev) => logoutApp(prev));
       if (firebaseUser) {
+        void signOutDeveloperFirebase().catch(() => {});
         void signOutFirebase().catch(() => {});
       }
       pushToast('info', toastMessage);
