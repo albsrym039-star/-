@@ -2,13 +2,18 @@
   "id": "/",
   "name": "دفتر الديون الذكي",
   "short_name": "دفتر الديون",
-  "description": "تطبيق متكامل لإدارة الديون والحسابات والعملاء والموردين مع كشوفات حساب وتذكيرات واتساب وحماية بالبصمة.",
+  "description": "تطبيق متكامل لإدارة الديون والحسابات والعملاء والموردين مع كشوفات حساب وتذكيرات واتساب وحماية بالبصمة ومزامنة سحابية.",
   "lang": "ar",
   "dir": "rtl",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "launch_handler": {
+    "client_mode": ["focus-existing", "auto"]
+  },
   "orientation": "portrait",
+  "categories": ["finance", "business", "productivity"],
   "prefer_related_applications": false,
   "background_color": "#07111c",
   "theme_color": "#07111c",
@@ -30,6 +35,29 @@
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "الحسابات والعملاء",
+      "short_name": "الحسابات",
+      "description": "فتح قائمة العملاء والموردين",
+      "url": "/?page=contacts",
+      "icons": [{ "src": "/pwa-192x192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "سجل العمليات",
+      "short_name": "العمليات",
+      "description": "عرض جميع عمليات الديون والتسديدات",
+      "url": "/?page=transactions",
+      "icons": [{ "src": "/pwa-192x192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "التقارير والتحليلات",
+      "short_name": "التقارير",
+      "description": "مراجعة الملخص المالي والتقارير",
+      "url": "/?page=reports",
+      "icons": [{ "src": "/pwa-192x192.png", "sizes": "192x192", "type": "image/png" }]
     }
   ]
 }

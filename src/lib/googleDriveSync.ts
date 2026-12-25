@@ -4,15 +4,34 @@ import {
   generateLedgerBackupPdf,
   PDF_BACKUP_MIME,
 } from './pdfBackup';
-import { validateAndNormalizeDatabase } from './storage';
+import { normalizeStorageScope, validateAndNormalizeDatabase } from './storage';
 
 export const DRIVE_BACKUP_FILE_NAME = 'smart-debt-ledger-backup.pdf';
 export const DRIVE_CLIENTS_ZIP_FILE_NAME = 'smart-debt-clients-statements.zip';
 export const ZIP_BACKUP_MIME = 'application/zip';
+
+export function getDriveBackupFileName(scopeKey?: string | null): string {
+  const safe = normalizeStorageScope(scopeKey);
+  if (safe === 'developer' || safe === 'primary') {
+    return DRIVE_BACKUP_FILE_NAME;
+  }
+  return `smart-debt-ledger-backup-${safe}.pdf`;
+}
+
+export function getDriveClientsZipFileName(scopeKey?: string | null): string {
+  const safe = normalizeStorageScope(scopeKey);
+  if (safe === 'developer' || safe === 'primary') {
+    return DRIVE_CLIENTS_ZIP_FILE_NAME;
+  }
+  return `smart-debt-clients-statements-${safe}.zip`;
+}
 const DRIVE_FILES_API = 'https://www.googleapis.com/drive/v3/files';
 const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3/files';
+const SEARCH_TIMEOUT_MS = 15000;
+const TRANSFER_TIMEOUT_MS = 30000;
+const MAX_RETRY_ATTEMPTS = 2;
 
-export const AUTO_SYNC_INTERVAL_SECONDS = 30;
+export const AUTO_SYNC_INTERVAL_SECONDS = 40;
 
 export interface DriveBackupMeta {
   id: string;
@@ -32,132 +51,304 @@ export type CloudSyncStatus =
   | 'error';
 
 export class DriveAuthError extends Error {
-  constructor(message = 'انتهت جلسة الاتصال بـ Google Drive. يرجى إعادة تسجيل الدخول.') {
+  readonly needsConsent: boolean;
+
+  constructor(
+    message = 'انتهت جلسة الاتصال بـ Google Drive. يرجى إعادة تسجيل الدخول.',
+    needsConsent = false,
+  ) {
     super(message);
     this.name = 'DriveAuthError';
+    this.needsConsent = needsConsent;
   }
 }
 
+function hashString(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(36);
+}
+
 export function computeDatabaseFingerprint(db: LedgerDatabase): string {
-  const settingsSig = JSON.stringify(db.settings);
-  return `${db.lastSavedAt}|${db.contacts.length}|${db.transactions.length}|${settingsSig.length}`;
+  const settingsHash = hashString(JSON.stringify(db.settings));
+  const contactsSig = db.contacts
+    .map((c) => `${c.id}:${c.updatedAt}:${c.name}:${c.phone}`)
+    .join('|');
+  const txSig = db.transactions
+    .map((t) => `${t.id}:${t.updatedAt}:${t.amount}:${t.type}:${t.contactId}`)
+    .join('|');
+  return `${db.contacts.length}:${db.transactions.length}:${settingsHash}:${hashString(contactsSig)}:${hashString(txSig)}`;
+}
+
+interface DriveErrorPayload {
+  error?: {
+    code?: number;
+    message?: string;
+    status?: string;
+    errors?: { reason?: string; message?: string }[];
+  };
+}
+
+function buildMultipartRelatedBody(
+  metadata: Record<string, unknown>,
+  fileBlob: Blob,
+  fileMimeType: string,
+): { body: Blob; contentType: string } {
+  const boundary = `smart_debt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  const headerPart =
+    `--${boundary}\r\n` +
+    `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+    `${JSON.stringify(metadata)}\r\n` +
+    `--${boundary}\r\n` +
+    `Content-Type: ${fileMimeType}\r\n\r\n`;
+  const footerPart = `\r\n--${boundary}--`;
+
+  return {
+    body: new Blob([headerPart, fileBlob, footerPart], {
+      type: `multipart/related; boundary=${boundary}`,
+    }),
+    contentType: `multipart/related; boundary=${boundary}`,
+  };
+}
+
+function isRetryableStatus(status: number): boolean {
+  return status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+}
+
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, ms);
+  });
+}
+
+async function fetchDriveWithRetry(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  attempts = MAX_RETRY_ATTEMPTS,
+): Promise<Response> {
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt <= attempts; attempt += 1) {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetch(url, { ...init, signal: controller.signal });
+      window.clearTimeout(timer);
+      if (attempt < attempts && isRetryableStatus(response.status)) {
+        await waitMs(700 * (attempt + 1));
+        continue;
+      }
+      return response;
+    } catch (err) {
+      window.clearTimeout(timer);
+      lastError = err;
+      if (attempt < attempts) {
+        await waitMs(700 * (attempt + 1));
+        continue;
+      }
+    }
+  }
+
+  if (lastError instanceof DOMException && lastError.name === 'AbortError') {
+    throw new Error('انتهت مهلة الاتصال بـ Google Drive. تحقق من سرعة الإنترنت وحاول مرة أخرى.');
+  }
+  throw new Error('تعذر الاتصال بخوادم Google Drive حالياً. تحقق من اتصال الإنترنت ثم أعد المحاولة.');
 }
 
 async function handleDriveResponseError(res: Response, fallback: string): Promise<never> {
   if (res.status === 401) {
-    throw new DriveAuthError();
+    throw new DriveAuthError('انتهت جلسة الاتصال بـ Google Drive. يرجى إعادة الربط بحساب Google.');
   }
+
   let detail = '';
+  let reasons: string[] = [];
+  let apiStatus = '';
   try {
-    const json = (await res.json()) as { error?: { message?: string } };
+    const json = (await res.json()) as DriveErrorPayload;
     detail = json.error?.message ?? '';
+    apiStatus = json.error?.status ?? '';
+    reasons = (json.error?.errors ?? [])
+      .map((e) => e.reason ?? '')
+      .filter(Boolean);
   } catch {
     // ignore JSON parse error
   }
+
+  const lowerDetail = detail.toLowerCase();
+  const hasReason = (name: string) =>
+    reasons.some((r) => r.toLowerCase() === name.toLowerCase());
+
+  if (
+    res.status === 403 &&
+    (hasReason('insufficientPermissions') ||
+      hasReason('insufficientFilePermissions') ||
+      apiStatus === 'PERMISSION_DENIED' && lowerDetail.includes('scope') ||
+      lowerDetail.includes('insufficient authentication scopes'))
+  ) {
+    throw new DriveAuthError(
+      'لم يتم منح التطبيق صلاحية الوصول إلى Google Drive. اضغط "إعادة الربط بحساب Google" ووافق على صلاحية Google Drive.',
+      true,
+    );
+  }
+
+  if (
+    res.status === 403 &&
+    (hasReason('accessNotConfigured') ||
+      lowerDetail.includes('google drive api has not been used') ||
+      lowerDetail.includes('has not been enabled'))
+  ) {
+    throw new Error(
+      'خدمة Google Drive API غير مفعّلة في مشروع Google Cloud المرتبط بالتطبيق. يرجى تفعيلها من وحدة تحكم Google Cloud ثم إعادة المحاولة.',
+    );
+  }
+
+  if (
+    res.status === 403 &&
+    (hasReason('storageQuotaExceeded') || lowerDetail.includes('quota exceeded'))
+  ) {
+    throw new Error(
+      'مساحة التخزين في حساب Google Drive ممتلئة. حرّر بعض المساحة ثم أعد المحاولة.',
+    );
+  }
+
+  if (
+    res.status === 403 &&
+    (hasReason('rateLimitExceeded') || hasReason('userRateLimitExceeded'))
+  ) {
+    throw new Error('تم تجاوز حد الطلبات المؤقت لـ Google Drive. سيعيد التطبيق المحاولة تلقائياً.');
+  }
+
+  if (res.status === 404) {
+    throw new Error('ملف النسخة الاحتياطية غير موجود أو تم حذفه من Google Drive.');
+  }
+
   throw new Error(detail ? `${fallback}: ${detail}` : fallback);
 }
 
-export async function findLatestDriveBackup(
+async function findLatestFileByName(
   accessToken: string,
+  fileName: string,
+  errorFallback: string,
 ): Promise<DriveBackupMeta | null> {
-  const query = encodeURIComponent(
-    `name = '${DRIVE_BACKUP_FILE_NAME}' and trashed = false`,
-  );
-  const fields = encodeURIComponent('files(id,name,modifiedTime,size)');
-  const url = `${DRIVE_FILES_API}?q=${query}&fields=${fields}&orderBy=modifiedTime desc&pageSize=5&spaces=drive`;
+  const safeName = fileName.replace(/'/g, "\\'");
+  const query = encodeURIComponent(`name = '${safeName}' and trashed = false`);
+  const fields = encodeURIComponent('files(id,name,modifiedTime,size,mimeType)');
+  const url = `${DRIVE_FILES_API}?q=${query}&fields=${fields}&orderBy=modifiedTime desc&pageSize=10&spaces=drive`;
 
-  const res = await fetch(url, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-  });
+  const res = await fetchDriveWithRetry(
+    url,
+    { headers: { Authorization: `Bearer ${accessToken}` } },
+    SEARCH_TIMEOUT_MS,
+  );
 
   if (!res.ok) {
-    await handleDriveResponseError(res, 'تعذر البحث عن النسخة الاحتياطية في Google Drive');
+    await handleDriveResponseError(res, errorFallback);
   }
 
   const data = (await res.json()) as {
     files?: { id?: string; name?: string; modifiedTime?: string; size?: string }[];
   };
-  const file = data.files?.[0];
+  const file = data.files?.find((f) => Boolean(f?.id));
   if (!file?.id) return null;
 
   return {
     id: file.id,
-    name: file.name ?? DRIVE_BACKUP_FILE_NAME,
+    name: file.name ?? fileName,
     modifiedTime: file.modifiedTime ?? new Date().toISOString(),
     sizeBytes: Number(file.size ?? 0) || 0,
   };
 }
 
-export async function uploadBackupToDrive(
+export async function findLatestDriveBackup(
   accessToken: string,
-  database: LedgerDatabase,
-  existingFileId?: string | null,
-): Promise<DriveBackupMeta> {
-  const pdfBlob = await generateLedgerBackupPdf(database);
+  scopeKey?: string | null,
+): Promise<DriveBackupMeta | null> {
+  return findLatestFileByName(
+    accessToken,
+    getDriveBackupFileName(scopeKey),
+    'تعذر البحث عن النسخة الاحتياطية في Google Drive',
+  );
+}
 
-  // Update existing PDF backup file directly when fileId is known
-  if (existingFileId) {
-    const patchUrl = `${DRIVE_UPLOAD_API}/${encodeURIComponent(existingFileId)}?uploadType=media&fields=id,name,modifiedTime,size`;
-    const patchRes = await fetch(patchUrl, {
+async function patchDriveFile(
+  accessToken: string,
+  fileId: string,
+  blob: Blob,
+  mimeType: string,
+  fileName: string,
+  errorFallback: string,
+): Promise<DriveBackupMeta | null> {
+  const patchUrl = `${DRIVE_UPLOAD_API}/${encodeURIComponent(fileId)}?uploadType=media&fields=id,name,modifiedTime,size`;
+  const patchRes = await fetchDriveWithRetry(
+    patchUrl,
+    {
       method: 'PATCH',
       headers: {
         Authorization: `Bearer ${accessToken}`,
-        'Content-Type': PDF_BACKUP_MIME,
+        'Content-Type': mimeType,
       },
-      body: pdfBlob,
-    });
+      body: blob,
+    },
+    TRANSFER_TIMEOUT_MS,
+  );
 
-    if (patchRes.ok) {
-      const updated = (await patchRes.json()) as {
-        id: string;
-        name?: string;
-        modifiedTime?: string;
-        size?: string;
-      };
-      return {
-        id: updated.id,
-        name: updated.name ?? DRIVE_BACKUP_FILE_NAME,
-        modifiedTime: updated.modifiedTime ?? new Date().toISOString(),
-        sizeBytes: Number(updated.size ?? pdfBlob.size) || pdfBlob.size,
-      };
-    }
-
-    if (patchRes.status === 401) {
-      throw new DriveAuthError();
-    }
-    // If file was removed externally (404), fall through to create a fresh PDF backup file.
-    if (patchRes.status !== 404) {
-      await handleDriveResponseError(patchRes, 'تعذر تحديث النسخة الاحتياطية على Google Drive');
-    }
+  if (patchRes.ok) {
+    const updated = (await patchRes.json()) as {
+      id: string;
+      name?: string;
+      modifiedTime?: string;
+      size?: string;
+    };
+    return {
+      id: updated.id,
+      name: updated.name ?? fileName,
+      modifiedTime: updated.modifiedTime ?? new Date().toISOString(),
+      sizeBytes: Number(updated.size ?? blob.size) || blob.size,
+    };
   }
 
-  // Create a brand new multipart binary PDF backup file
+  if (patchRes.status === 404) {
+    // File was deleted externally; caller should create a fresh file.
+    return null;
+  }
+
+  await handleDriveResponseError(patchRes, errorFallback);
+  return null;
+}
+
+async function createDriveFile(
+  accessToken: string,
+  blob: Blob,
+  mimeType: string,
+  fileName: string,
+  description: string,
+  errorFallback: string,
+): Promise<DriveBackupMeta> {
   const metadata = {
-    name: DRIVE_BACKUP_FILE_NAME,
-    mimeType: PDF_BACKUP_MIME,
-    description: 'نسخة احتياطية تلقائية بصيغة PDF لتطبيق دفتر الديون الذكي',
+    name: fileName,
+    mimeType,
+    description,
   };
 
-  const formData = new FormData();
-  formData.append(
-    'metadata',
-    new Blob([JSON.stringify(metadata)], { type: 'application/json; charset=UTF-8' }),
-  );
-  formData.append('file', pdfBlob, DRIVE_BACKUP_FILE_NAME);
-
-  const createRes = await fetch(
+  const { body, contentType } = buildMultipartRelatedBody(metadata, blob, mimeType);
+  const createRes = await fetchDriveWithRetry(
     `${DRIVE_UPLOAD_API}?uploadType=multipart&fields=id,name,modifiedTime,size`,
     {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${accessToken}`,
+        'Content-Type': contentType,
       },
-      body: formData,
+      body,
     },
+    TRANSFER_TIMEOUT_MS,
   );
 
   if (!createRes.ok) {
-    await handleDriveResponseError(createRes, 'تعذر إنشاء النسخة الاحتياطية على Google Drive');
+    await handleDriveResponseError(createRes, errorFallback);
   }
 
   const created = (await createRes.json()) as {
@@ -168,21 +359,62 @@ export async function uploadBackupToDrive(
   };
   return {
     id: created.id,
-    name: created.name ?? DRIVE_BACKUP_FILE_NAME,
+    name: created.name ?? fileName,
     modifiedTime: created.modifiedTime ?? new Date().toISOString(),
-    sizeBytes: Number(created.size ?? pdfBlob.size) || pdfBlob.size,
+    sizeBytes: Number(created.size ?? blob.size) || blob.size,
   };
+}
+
+export async function uploadBackupToDrive(
+  accessToken: string,
+  database: LedgerDatabase,
+  existingFileId?: string | null,
+  scopeKey?: string | null,
+): Promise<DriveBackupMeta> {
+  const fileName = getDriveBackupFileName(scopeKey);
+  const pdfBlob = await generateLedgerBackupPdf(database);
+
+  let targetFileId = existingFileId ?? null;
+  if (!targetFileId) {
+    // Avoid creating duplicate backups if an existing file already exists on Drive.
+    try {
+      const existing = await findLatestDriveBackup(accessToken, scopeKey);
+      targetFileId = existing?.id ?? null;
+    } catch (err) {
+      if (err instanceof DriveAuthError) throw err;
+    }
+  }
+
+  if (targetFileId) {
+    const updated = await patchDriveFile(
+      accessToken,
+      targetFileId,
+      pdfBlob,
+      PDF_BACKUP_MIME,
+      fileName,
+      'تعذر تحديث النسخة الاحتياطية على Google Drive',
+    );
+    if (updated) return updated;
+  }
+
+  return createDriveFile(
+    accessToken,
+    pdfBlob,
+    PDF_BACKUP_MIME,
+    fileName,
+    'نسخة احتياطية تلقائية بصيغة PDF لتطبيق دفتر الديون الذكي',
+    'تعذر إنشاء النسخة الاحتياطية على Google Drive',
+  );
 }
 
 export async function downloadBackupFromDrive(
   accessToken: string,
   fileId: string,
 ): Promise<LedgerDatabase> {
-  const res = await fetch(
+  const res = await fetchDriveWithRetry(
     `${DRIVE_FILES_API}/${encodeURIComponent(fileId)}?alt=media`,
-    {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    },
+    { headers: { Authorization: `Bearer ${accessToken}` } },
+    TRANSFER_TIMEOUT_MS,
   );
 
   if (!res.ok) {
@@ -214,112 +446,50 @@ export async function downloadBackupFromDrive(
 
 export async function findLatestClientsZipOnDrive(
   accessToken: string,
+  scopeKey?: string | null,
 ): Promise<DriveBackupMeta | null> {
-  const query = encodeURIComponent(
-    `name = '${DRIVE_CLIENTS_ZIP_FILE_NAME}' and trashed = false`,
+  return findLatestFileByName(
+    accessToken,
+    getDriveClientsZipFileName(scopeKey),
+    'تعذر البحث عن ملف ZIP للعملاء في Google Drive',
   );
-  const fields = encodeURIComponent('files(id,name,modifiedTime,size)');
-  const url = `${DRIVE_FILES_API}?q=${query}&fields=${fields}&orderBy=modifiedTime desc&pageSize=5&spaces=drive`;
-
-  const res = await fetch(url, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-  });
-
-  if (!res.ok) {
-    await handleDriveResponseError(res, 'تعذر البحث عن ملف ZIP للعملاء في Google Drive');
-  }
-
-  const data = (await res.json()) as {
-    files?: { id?: string; name?: string; modifiedTime?: string; size?: string }[];
-  };
-  const file = data.files?.[0];
-  if (!file?.id) return null;
-
-  return {
-    id: file.id,
-    name: file.name ?? DRIVE_CLIENTS_ZIP_FILE_NAME,
-    modifiedTime: file.modifiedTime ?? new Date().toISOString(),
-    sizeBytes: Number(file.size ?? 0) || 0,
-  };
 }
 
 export async function uploadClientsZipToDrive(
   accessToken: string,
   zipBlob: Blob,
   existingFileId?: string | null,
+  scopeKey?: string | null,
 ): Promise<DriveBackupMeta> {
-  if (existingFileId) {
-    const patchUrl = `${DRIVE_UPLOAD_API}/${encodeURIComponent(existingFileId)}?uploadType=media&fields=id,name,modifiedTime,size`;
-    const patchRes = await fetch(patchUrl, {
-      method: 'PATCH',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': ZIP_BACKUP_MIME,
-      },
-      body: zipBlob,
-    });
-
-    if (patchRes.ok) {
-      const updated = (await patchRes.json()) as {
-        id: string;
-        name?: string;
-        modifiedTime?: string;
-        size?: string;
-      };
-      return {
-        id: updated.id,
-        name: updated.name ?? DRIVE_CLIENTS_ZIP_FILE_NAME,
-        modifiedTime: updated.modifiedTime ?? new Date().toISOString(),
-        sizeBytes: Number(updated.size ?? zipBlob.size) || zipBlob.size,
-      };
-    }
-
-    if (patchRes.status === 401) {
-      throw new DriveAuthError();
-    }
-    if (patchRes.status !== 404) {
-      await handleDriveResponseError(patchRes, 'تعذر تحديث ملف ZIP للعملاء على Google Drive');
+  const fileName = getDriveClientsZipFileName(scopeKey);
+  let targetFileId = existingFileId ?? null;
+  if (!targetFileId) {
+    try {
+      const existing = await findLatestClientsZipOnDrive(accessToken, scopeKey);
+      targetFileId = existing?.id ?? null;
+    } catch (err) {
+      if (err instanceof DriveAuthError) throw err;
     }
   }
 
-  const metadata = {
-    name: DRIVE_CLIENTS_ZIP_FILE_NAME,
-    mimeType: ZIP_BACKUP_MIME,
-    description: 'أرشيف مضغوط (ZIP) يحتوي على كشوفات PDF منفصلة لكل عميل - دفتر الديون الذكي',
-  };
-
-  const formData = new FormData();
-  formData.append(
-    'metadata',
-    new Blob([JSON.stringify(metadata)], { type: 'application/json; charset=UTF-8' }),
-  );
-  formData.append('file', zipBlob, DRIVE_CLIENTS_ZIP_FILE_NAME);
-
-  const createRes = await fetch(
-    `${DRIVE_UPLOAD_API}?uploadType=multipart&fields=id,name,modifiedTime,size`,
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-      },
-      body: formData,
-    },
-  );
-
-  if (!createRes.ok) {
-    await handleDriveResponseError(createRes, 'تعذر رفع ملف ZIP للعملاء إلى Google Drive');
+  if (targetFileId) {
+    const updated = await patchDriveFile(
+      accessToken,
+      targetFileId,
+      zipBlob,
+      ZIP_BACKUP_MIME,
+      fileName,
+      'تعذر تحديث ملف ZIP للعملاء على Google Drive',
+    );
+    if (updated) return updated;
   }
 
-  const created = (await createRes.json()) as {
-    id: string;
-    name?: string;
-    modifiedTime?: string;
-    size?: string;
-  };
-  return {
-    id: created.id,
-    name: created.name ?? DRIVE_CLIENTS_ZIP_FILE_NAME,
-    modifiedTime: created.modifiedTime ?? new Date().toISOString(),
-    sizeBytes: Number(created.size ?? zipBlob.size) || zipBlob.size,
-  };
+  return createDriveFile(
+    accessToken,
+    zipBlob,
+    ZIP_BACKUP_MIME,
+    fileName,
+    'أرشيف مضغوط (ZIP) يحتوي على كشوفات PDF منفصلة لكل عميل - دفتر الديون الذكي',
+    'تعذر رفع ملف ZIP للعملاء إلى Google Drive',
+  );
 }

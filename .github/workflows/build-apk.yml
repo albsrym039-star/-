@@ -9,6 +9,8 @@ on:
 jobs:
   build-apk:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -67,9 +69,24 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
 
+      - name: Prepare APK filename
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk smart-debt-ledger.apk
+
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: smart-debt-ledger-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: smart-debt-ledger.apk
           if-no-files-found: error
+
+      - name: Publish APK to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest smart-debt-ledger.apk --clobber
+          else
+            gh release create latest smart-debt-ledger.apk \
+              --title "دفتر الديون الذكي (Android APK)" \
+              --notes "أحدث نسخة APK جاهزة للتحميل والتثبيت المباشر."
+          fi

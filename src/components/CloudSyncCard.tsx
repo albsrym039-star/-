@@ -22,6 +22,7 @@ export interface CloudSyncUIState {
   user: User | null;
   status: CloudSyncStatus;
   remoteMeta: DriveBackupMeta | null;
+  backupFileName?: string;
   awaitingInitialChoice: boolean;
   lastSyncedAt: string | null;
   autoSyncEnabled: boolean;
@@ -33,6 +34,7 @@ export interface CloudSyncUIState {
 }
 
 interface CloudSyncCardProps {
+  id?: string;
   cloud: CloudSyncUIState;
   onConnect: () => void;
   onDisconnect: () => void;
@@ -71,6 +73,7 @@ function GoogleLogo() {
 }
 
 export function CloudSyncCard({
+  id,
   cloud,
   onConnect,
   onDisconnect,
@@ -79,8 +82,11 @@ export function CloudSyncCard({
   onRequestRestore,
   onConfirmInitialUpload,
 }: CloudSyncCardProps) {
+  const activeFileName = cloud.remoteMeta?.name || cloud.backupFileName || DRIVE_BACKUP_FILE_NAME;
   const isConnected =
-    cloud.status !== 'disconnected' && cloud.status !== 'needs_reauth';
+    Boolean(cloud.user) &&
+    cloud.status !== 'disconnected' &&
+    cloud.status !== 'needs_reauth';
 
   const statusMeta = (() => {
     switch (cloud.status) {
@@ -148,7 +154,10 @@ export function CloudSyncCard({
   const StatusIcon = statusMeta.Icon;
 
   return (
-    <section className="bg-white dark:bg-navy-900 border border-[#e4decf] dark:border-navy-800 rounded-2xl p-6 space-y-5">
+    <section
+      id={id}
+      className="bg-white dark:bg-navy-900 border border-[#e4decf] dark:border-navy-800 rounded-2xl p-6 space-y-5 scroll-mt-20"
+    >
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="flex items-center gap-3">
           <div className="w-10 h-10 rounded-lg bg-gold-100/70 dark:bg-gold-500/15 text-gold-700 dark:text-gold-300 border border-gold-500/30 flex items-center justify-center shrink-0">
@@ -159,7 +168,7 @@ export function CloudSyncCard({
               المزامنة السحابية والنسخ الاحتياطي التلقائي (Google Drive)
             </h2>
             <p className="text-xs text-slate-500 dark:text-[#8ea0b3] mt-0.5">
-              حفظ وتحديث تلقائي كل {AUTO_SYNC_INTERVAL_SECONDS} ثانية على حساب Google Drive الخاص بك
+              حفظ وتحديث تلقائي كل {AUTO_SYNC_INTERVAL_SECONDS} ثانية (وعند الخروج من التطبيق أو عودة الاتصال) على حساب Google Drive الخاص بك
             </p>
           </div>
         </div>
@@ -179,7 +188,7 @@ export function CloudSyncCard({
             <p className="text-sm font-semibold text-navy-900 dark:text-[#f4f1e8]">
               {cloud.status === 'needs_reauth'
                 ? 'أعد ربط حساب Google Drive لاستئناف المزامنة التلقائية'
-                : 'اربط حساب Google Drive لحماية دفترك سحابياً كل 30 ثانية'}
+                : `اربط حساب Google Drive لحماية دفترك سحابياً كل ${AUTO_SYNC_INTERVAL_SECONDS} ثانية`}
             </p>
             <p className="text-xs text-slate-600 dark:text-[#9eb0c3] leading-relaxed">
               {cloud.user?.email && cloud.status === 'needs_reauth' ? (
@@ -190,8 +199,8 @@ export function CloudSyncCard({
               ) : (
                 <>
                   بياناتك المحلية محفوظة وآمنة بالكامل على جهازك حتى بدون تسجيل الدخول. عند الربط،
-                  ينشئ التطبيق ملف النسخة الاحتياطية الخاص به فقط ({' '}
-                  <span className="font-mono">{DRIVE_BACKUP_FILE_NAME}</span>) ولا يطّلع على أي
+                  ينشئ التطبيق ملف النسخة الاحتياطية الخاص بحسابك فقط ({' '}
+                  <span className="font-mono" dir="ltr">{activeFileName}</span>) ولا يطّلع على أي
                   ملفات أخرى في حسابك.
                 </>
               )}
@@ -337,7 +346,7 @@ export function CloudSyncCard({
               </p>
               <p className="text-xs text-slate-700 dark:text-[#dfd9c8] leading-relaxed">
                 اضغط أدناه لإنشاء ملف النسخة الاحتياطية (
-                <span className="font-mono">{DRIVE_BACKUP_FILE_NAME}</span>) ورفع بيانات دفترك،
+                <span className="font-mono" dir="ltr">{activeFileName}</span>) ورفع بيانات دفترك،
                 وسيبدأ التطبيق بعد ذلك بتحديثه تلقائياً كل {AUTO_SYNC_INTERVAL_SECONDS} ثانية عند
                 أي تغيير.
               </p>
@@ -360,9 +369,9 @@ export function CloudSyncCard({
               <p
                 className="text-xs font-mono text-navy-900 dark:text-[#f4f1e8] mt-1 truncate"
                 dir="ltr"
-                title={DRIVE_BACKUP_FILE_NAME}
+                title={activeFileName}
               >
-                {DRIVE_BACKUP_FILE_NAME}
+                {activeFileName}
               </p>
             </div>
             <div>
@@ -436,9 +445,21 @@ export function CloudSyncCard({
       )}
 
       {cloud.errorMessage && (
-        <div className="flex items-start gap-2.5 p-3.5 rounded-lg bg-rose-50 dark:bg-rose-950/35 border border-rose-200 dark:border-rose-900/60 text-xs text-rose-800 dark:text-rose-200">
-          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
-          <p className="leading-relaxed">{cloud.errorMessage}</p>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-lg bg-rose-50 dark:bg-rose-950/35 border border-rose-200 dark:border-rose-900/60 text-xs text-rose-800 dark:text-rose-200">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
+            <p className="leading-relaxed">{cloud.errorMessage}</p>
+          </div>
+          {isConnected && cloud.status === 'error' && (
+            <button
+              type="button"
+              onClick={onSyncNow}
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 self-start sm:self-center"
+            >
+              <RefreshCw className="w-3 h-3" />
+              إعادة المحاولة
+            </button>
+          )}
         </div>
       )}
     </section>

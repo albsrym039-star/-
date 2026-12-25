@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Copy, ExternalLink, MessageSquare, Smartphone, X } from 'lucide-react';
 import type {
   ContactSummary,
@@ -52,6 +52,24 @@ export function ReminderModal({
   const [channel, setChannel] = useState<ReminderChannel>('whatsapp');
   const [message, setMessage] = useState('');
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!state) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [state, onClose]);
 
   const summary = state?.summary ?? null;
 
@@ -150,12 +168,36 @@ export function ReminderModal({
             : 'إشعار تذكير بمستحقات مالية';
 
   const handleCopy = async () => {
+    let ok = false;
     try {
       await navigator.clipboard.writeText(message);
+      ok = true;
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = message;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      try {
+        ok = document.execCommand('copy');
+      } catch {
+        ok = false;
+      } finally {
+        document.body.removeChild(textarea);
+      }
+    }
+    if (ok) {
       setCopied(true);
       onCopied();
-      window.setTimeout(() => setCopied(false), 2000);
-    } catch {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 2000);
+    } else {
       setCopied(false);
     }
   };

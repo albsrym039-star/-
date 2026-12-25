@@ -19,7 +19,7 @@ const EMBED_START = 'SMART_DEBT_BACKUP_V1:';
 const EMBED_END = ':END_SMART_DEBT';
 const MAX_VISUAL_TX_ROWS = 400; // Visual pages cap; full dataset is always embedded losslessly.
 
-// A4 at ~150 DPI for crisp Arabic typography and fast upload every 30s
+// A4 at ~150 DPI for crisp Arabic typography and fast upload every 40s
 const PAGE_W = 1240;
 const PAGE_H = 1754;
 const MARGIN_X = 64;

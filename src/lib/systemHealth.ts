@@ -8,6 +8,7 @@ import type {
 } from '../types';
 import { CURRENCIES, OPERATION_TO_TYPE, roundMoney, todayISO } from './format';
 import { DEFAULT_SETTINGS, LEGACY_DEFAULT_BUSINESS_NAME } from './sampleData';
+import { normalizeStorageScope } from './storage';
 
 export interface SystemHealthReport {
   status: 'healthy' | 'repaired' | 'warning';
@@ -34,6 +35,10 @@ const ERROR_LOG_KEY = 'smart_debt_health_log_v1';
 const LAST_REPORT_KEY = 'smart_debt_last_health_report_v1';
 const MAX_ERROR_EVENTS = 10;
 const ERROR_COOLDOWN_MS = 8000;
+
+function getScopedReportKey(scopeKey?: string | null): string {
+  return `${LAST_REPORT_KEY}__${normalizeStorageScope(scopeKey)}`;
+}
 
 const VALID_CATEGORIES = new Set<Contact['category']>(['customer', 'supplier', 'personal', 'other']);
 const VALID_METHODS = new Set<PaymentMethod>(['cash', 'mastercard']);
@@ -135,9 +140,10 @@ export function recordHandledError(
   return event;
 }
 
-export function loadLastHealthReport(): SystemHealthReport | null {
+export function loadLastHealthReport(scopeKey?: string | null): SystemHealthReport | null {
   try {
-    const raw = window.localStorage.getItem(LAST_REPORT_KEY);
+    const key = getScopedReportKey(scopeKey);
+    const raw = window.localStorage.getItem(key);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<SystemHealthReport>;
     if (!parsed || typeof parsed.checkedAt !== 'string' || typeof parsed.summary !== 'string') {
@@ -162,9 +168,9 @@ export function loadLastHealthReport(): SystemHealthReport | null {
   }
 }
 
-export function saveLastHealthReport(report: SystemHealthReport): void {
+export function saveLastHealthReport(report: SystemHealthReport, scopeKey?: string | null): void {
   try {
-    window.localStorage.setItem(LAST_REPORT_KEY, JSON.stringify(report));
+    window.localStorage.setItem(getScopedReportKey(scopeKey), JSON.stringify(report));
   } catch {
     // ignore storage errors
   }
@@ -174,7 +180,10 @@ export function saveLastHealthReport(report: SystemHealthReport): void {
  * Performs comprehensive, non-destructive integrity verification and automatic self-healing
  * on contacts, transactions, installment links, dates, payment methods, and unified templates.
  */
-export function autoRepairDatabase(db: LedgerDatabase): {
+export function autoRepairDatabase(
+  db: LedgerDatabase,
+  scopeKey?: string | null,
+): {
   repaired: LedgerDatabase;
   changed: boolean;
   report: SystemHealthReport;
@@ -453,7 +462,7 @@ export function autoRepairDatabase(db: LedgerDatabase): {
     summary,
   };
 
-  saveLastHealthReport(report);
+  saveLastHealthReport(report, scopeKey);
 
   return {
     repaired: changed

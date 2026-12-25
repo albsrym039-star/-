@@ -623,10 +623,14 @@ export function buildReminderMessage(
 }
 
 export function buildWhatsAppHref(phone: string, message: string): string | null {
-  const cleaned = phone.replace(/[^\d]/g, '');
+  let cleaned = phone.replace(/[^\d]/g, '');
   if (cleaned.length < 8) return null;
-  const normalized = cleaned.startsWith('00') ? cleaned.slice(2) : cleaned;
-  return `https://wa.me/${normalized}?text=${encodeURIComponent(message)}`;
+  if (cleaned.startsWith('00')) {
+    cleaned = cleaned.slice(2);
+  } else if (cleaned.length === 11 && cleaned.startsWith('07')) {
+    cleaned = `964${cleaned.slice(1)}`;
+  }
+  return `https://wa.me/${cleaned}?text=${encodeURIComponent(message)}`;
 }
 
 export function buildSmsHref(phone: string, message: string): string | null {

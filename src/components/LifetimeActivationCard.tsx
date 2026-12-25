@@ -1,10 +1,11 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   Briefcase,
   Check,
   CheckCircle2,
   Copy,
   CreditCard,
+  Database,
   Download,
   Eye,
   EyeOff,
@@ -15,6 +16,7 @@ import {
   Phone,
   Plus,
   Power,
+  QrCode,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -26,23 +28,30 @@ import {
 import {
   activateMerchantAccount,
   addWhatsAppChannel,
+  buildActivationWhatsAppMessage,
   buildMerchantWhatsAppMessage,
   deleteMerchantAccount,
   deleteWhatsAppChannel,
+  hasDeveloperAuth,
   regenerateMerchantCode,
   sanitizeMastercardNumber,
   toggleMerchantAccountActive,
   toggleWhatsAppChannel,
+  unlockDeveloperSessionByPassword,
   updateApkDownloadUrl,
   type AppAuthState,
+  type DeveloperSecretPayload,
   type MerchantAccount,
   type WhatsAppChannelKind,
 } from '../lib/appAuth';
 import { WhatsAppChannelButtons } from './WhatsAppChannelButtons';
+import { QrCodeModal } from './QrCodeModal';
 
 interface LifetimeActivationCardProps {
   authState: AppAuthState;
   businessName: string;
+  devSession?: DeveloperSecretPayload | null;
+  onDevSessionChange?: (next: DeveloperSecretPayload | null) => void;
   onAuthChange: (next: AppAuthState) => void;
   onNotify: (type: 'success' | 'info', message: string) => void;
 }
@@ -81,6 +90,8 @@ async function writeClipboard(text: string): Promise<void> {
 export function LifetimeActivationCard({
   authState,
   businessName,
+  devSession,
+  onDevSessionChange,
   onAuthChange,
   onNotify,
 }: LifetimeActivationCardProps) {
@@ -108,10 +119,27 @@ export function LifetimeActivationCard({
   // Direct APK download link state (shown on LoginView)
   const [apkUrlInput, setApkUrlInput] = useState(authState.apkDownloadUrl || '');
   const [apkUrlError, setApkUrlError] = useState<string | null>(null);
+  const [qrModalOpen, setQrModalOpen] = useState(false);
+  const [devUnlockPwd, setDevUnlockPwd] = useState('');
+  const [devUnlockError, setDevUnlockError] = useState<string | null>(null);
+  const [isUnlockingDev, setIsUnlockingDev] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const markCopied = (key: string) => {
     setCopiedKey(key);
-    window.setTimeout(() => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
       setCopiedKey((prev) => (prev === key ? null : prev));
     }, 1800);
   };
@@ -256,10 +284,50 @@ export function LifetimeActivationCard({
   const lastActivatedMsg = lastActivatedMerchant
     ? buildMerchantWhatsAppMessage(lastActivatedMerchant, businessName)
     : '';
+  const standaloneInstallUrl = useMemo(() => {
+    if (typeof window === 'undefined') return '/install.html';
+    const base = `${window.location.origin}/install.html`;
+    if (authState.apkDownloadUrl) {
+      return `${base}?apk=${encodeURIComponent(authState.apkDownloadUrl)}`;
+    }
+    return base;
+  }, [authState.apkDownloadUrl]);
   const enabledChannelsCount = useMemo(
     () => authState.whatsappChannels.filter((c) => c.enabled).length,
     [authState.whatsappChannels],
   );
+  const hasDevCreds = hasDeveloperAuth(authState);
+  const activeDevPhone = devSession?.phone || authState.phone || '';
+  const activeDevCode = devSession?.lifetimeCode || authState.lifetimeCode;
+  const devActivationMsg = useMemo(
+    () =>
+      activeDevPhone
+        ? buildActivationWhatsAppMessage(authState, businessName, devSession)
+        : '',
+    [authState, businessName, devSession, activeDevPhone],
+  );
+
+  const handleUnlockDevForWhatsApp = async (e: FormEvent) => {
+    e.preventDefault();
+    if (isUnlockingDev) return;
+    setDevUnlockError(null);
+    setIsUnlockingDev(true);
+    try {
+      const res = await unlockDeveloperSessionByPassword(authState, devUnlockPwd);
+      if (!res.ok || !res.devSession) {
+        setDevUnlockError(res.error ?? 'كلمة مرور المطور غير صحيحة.');
+        return;
+      }
+      if (res.state !== authState) {
+        onAuthChange(res.state);
+      }
+      onDevSessionChange?.(res.devSession);
+      setDevUnlockPwd('');
+      onNotify('success', 'تم فك تشفير بيانات المطور للجلسة الحالية بنجاح.');
+    } finally {
+      setIsUnlockingDev(false);
+    }
+  };
 
   return (
     <>
@@ -439,7 +507,7 @@ export function LifetimeActivationCard({
               <div className="flex items-center gap-2 text-emerald-800 dark:text-emerald-300 text-xs font-bold">
                 <CheckCircle2 className="w-4 h-4 shrink-0" />
                 <span>
-                  تم تفعيل حساب {lastActivatedMerchant.name || 'التاجر'} بنجاح ونسخ رسالة التفعيل
+                  تم تفعيل حساب {lastActivatedMerchant.name || 'التاجر'} بقاعدة بيانات مستقلة ومعزولة تماماً
                 </span>
               </div>
               <p className="text-xs text-emerald-900/80 dark:text-emerald-200/85 font-mono" dir="ltr">
@@ -564,6 +632,10 @@ export function LifetimeActivationCard({
                                   موقوف
                                 </>
                               )}
+                            </span>
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium border border-sky-200 dark:border-sky-800/60 bg-sky-50 dark:bg-sky-950/35 text-sky-700 dark:text-sky-300">
+                              <Database className="w-3 h-3" />
+                              قاعدة بيانات مستقلة
                             </span>
                           </div>
                           <p className="text-xs font-mono text-slate-600 dark:text-[#96a7b9] mt-0.5" dir="ltr">
@@ -986,6 +1058,77 @@ export function LifetimeActivationCard({
             );
           })}
         </div>
+
+        {hasDevCreds && (
+          <div className="rounded-xl border border-emerald-300/70 dark:border-emerald-700/60 bg-emerald-50/70 dark:bg-emerald-950/30 p-4 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="space-y-0.5 min-w-0">
+                <p className="text-xs font-bold text-emerald-900 dark:text-emerald-200 inline-flex items-center gap-1.5">
+                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  إرسال بيانات التفعيل عبر واتساب / واتساب الأعمال
+                </p>
+                <p className="text-[11px] font-mono text-emerald-800/80 dark:text-emerald-300/85 truncate" dir="ltr">
+                  {activeDevPhone || authState.devAuth?.phoneMasked || '••••••'} · {activeDevCode}
+                </p>
+              </div>
+              {activeDevPhone && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopy(devActivationMsg, 'dev-activation-msg')}
+                  className="btn-press inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-white dark:bg-navy-900 border border-emerald-300 dark:border-emerald-700/60 text-emerald-800 dark:text-emerald-300 text-xs font-semibold whitespace-nowrap self-start sm:self-center"
+                >
+                  {copiedKey === 'dev-activation-msg' ? (
+                    <>
+                      <Check className="w-3.5 h-3.5" />
+                      تم نسخ الرسالة
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" />
+                      نسخ رسالة التفعيل
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+            {activeDevPhone ? (
+              <WhatsAppChannelButtons
+                phone={activeDevPhone}
+                message={devActivationMsg}
+                channels={authState.whatsappChannels}
+                fullWidth
+              />
+            ) : (
+              <form
+                onSubmit={(e) => void handleUnlockDevForWhatsApp(e)}
+                className="flex flex-col sm:flex-row gap-2 pt-1"
+              >
+                <input
+                  type="password"
+                  dir="ltr"
+                  autoComplete="off"
+                  value={devUnlockPwd}
+                  onChange={(e) => {
+                    setDevUnlockPwd(e.target.value);
+                    if (devUnlockError) setDevUnlockError(null);
+                  }}
+                  placeholder="أدخل كلمة مرور المطور لفك التشفير والإرسال"
+                  className="flex-1 rounded-lg border border-emerald-300/80 dark:border-emerald-700/60 bg-white dark:bg-navy-900 px-3 py-2 text-xs text-right text-navy-900 dark:text-[#f4f1e8] focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
+                />
+                <button
+                  type="submit"
+                  disabled={isUnlockingDev}
+                  className="btn-press px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold whitespace-nowrap disabled:opacity-60"
+                >
+                  {isUnlockingDev ? 'جاري التحقق...' : 'فك التشفير للإرسال'}
+                </button>
+              </form>
+            )}
+            {devUnlockError && (
+              <p className="text-xs font-medium text-rose-600 dark:text-rose-400">{devUnlockError}</p>
+            )}
+          </div>
+        )}
       </section>
 
       {/* Direct Android APK Download Link Configuration */}
@@ -1038,7 +1181,52 @@ export function LifetimeActivationCard({
             <p className="text-xs font-medium text-rose-600 dark:text-rose-400">{apkUrlError}</p>
           )}
         </form>
+
+        <div className="pt-3 border-t border-[#ece7da] dark:border-navy-800 space-y-2">
+          <p className="text-xs font-semibold text-navy-900 dark:text-[#dfe6ee]">
+            رابط التحميل المستقل للمشاركة مع التجار والعملاء
+          </p>
+          <div className="flex items-center gap-2 rounded-xl border border-[#e4decf] dark:border-navy-800 bg-[#faf8f2] dark:bg-navy-950 p-2.5">
+            <span
+              dir="ltr"
+              className="flex-1 text-xs font-mono text-slate-600 dark:text-[#9eb0c4] truncate px-1"
+            >
+              {standaloneInstallUrl}
+            </span>
+            <button
+              type="button"
+              onClick={() => void handleCopy(standaloneInstallUrl, 'install_link')}
+              className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white dark:bg-navy-900 border border-[#e4decf] dark:border-navy-700 text-xs font-semibold text-navy-900 dark:text-[#f4f1e8] hover:border-gold-500/50 shrink-0"
+            >
+              {copiedKey === 'install_link' ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-500" />
+                  تم النسخ
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" />
+                  نسخ الرابط
+                </>
+              )}
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={() => setQrModalOpen(true)}
+            className="btn-press w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl border border-gold-500/45 bg-gold-500/10 hover:bg-gold-500/20 text-gold-800 dark:text-gold-300 text-xs font-bold transition-colors"
+          >
+            <QrCode className="w-4 h-4" />
+            عرض وتحميل رمز QR للدخول المباشر إلى واجهة تسجيل الدخول
+          </button>
+        </div>
       </section>
+      <QrCodeModal
+        open={qrModalOpen}
+        businessName={businessName}
+        onClose={() => setQrModalOpen(false)}
+        onCopied={() => onNotify('success', 'تم نسخ رابط تسجيل الدخول بنجاح.')}
+      />
     </>
   );
 }

@@ -37,7 +37,8 @@ import {
 } from '../lib/sampleData';
 import { CloudSyncCard, type CloudSyncUIState } from './CloudSyncCard';
 import { LifetimeActivationCard } from './LifetimeActivationCard';
-import type { AppAuthState } from '../lib/appAuth';
+import { AUTO_SYNC_INTERVAL_SECONDS } from '../lib/googleDriveSync';
+import type { AppAuthState, DeveloperSecretPayload } from '../lib/appAuth';
 import type { HandledErrorEvent, SystemHealthReport } from '../lib/systemHealth';
 
 interface SettingsBackupViewProps {
@@ -66,6 +67,8 @@ interface SettingsBackupViewProps {
   onLoadSampleData: () => void;
   onClearAllData: () => void;
   authState: AppAuthState;
+  devSession?: DeveloperSecretPayload | null;
+  onDevSessionChange?: (next: DeveloperSecretPayload | null) => void;
   onAuthChange: (next: AppAuthState) => void;
   onNotify: (type: 'success' | 'info', message: string) => void;
 }
@@ -96,6 +99,8 @@ export function SettingsBackupView({
   onLoadSampleData,
   onClearAllData,
   authState,
+  devSession,
+  onDevSessionChange,
   onAuthChange,
   onNotify,
 }: SettingsBackupViewProps) {
@@ -290,7 +295,7 @@ export function SettingsBackupView({
         </p>
       </div>
 
-      {/* Real-time Google Drive Cloud Sync (every 30s) */}
+      {/* Real-time Google Drive Cloud Sync (every 40s) */}
       <CloudSyncCard
         cloud={cloud}
         onConnect={onCloudConnect}
@@ -305,6 +310,8 @@ export function SettingsBackupView({
       <LifetimeActivationCard
         authState={authState}
         businessName={database.settings.businessName}
+        devSession={devSession}
+        onDevSessionChange={onDevSessionChange}
         onAuthChange={onAuthChange}
         onNotify={onNotify}
       />
@@ -510,8 +517,8 @@ export function SettingsBackupView({
               حماية هجينة محلية + سحابية:{' '}
             </strong>
             تُحفظ عملياتك فوراً على جهازك عبر قاعدة بيانات IndexedDB المفهرسة مع نقاط استعادة تلقائية،
-            ويمكنك تفعيل النسخ الاحتياطي السحابي عبر Google Drive أعلاه لتحديث نسختك تلقائياً كل 30
-            ثانية واستعادتها على أي جهاز.
+            ويمكنك تفعيل النسخ الاحتياطي السحابي عبر Google Drive أعلاه لتحديث نسختك تلقائياً كل{' '}
+            {AUTO_SYNC_INTERVAL_SECONDS} ثانية واستعادتها على أي جهاز.
           </p>
         </div>
 

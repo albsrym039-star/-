@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import {
   FolderArchive,
   LayoutGrid,
@@ -9,6 +9,7 @@ import {
   Search,
   UserPlus,
   Users,
+  X,
 } from 'lucide-react';
 import type { ContactCategory, ContactSummary, LedgerSettings } from '../types';
 import {
@@ -48,13 +49,19 @@ export function ContactsView({
   onOpenReminder,
 }: ContactsViewProps) {
   const [search, setSearch] = useState('');
+  const deferredSearch = useDeferredValue(search);
   const [balanceFilter, setBalanceFilter] = useState<BalanceFilter>(initialFilter);
   const [categoryFilter, setCategoryFilter] = useState<'all' | ContactCategory>('all');
   const [sortBy, setSortBy] = useState<SortOption>('balance_desc');
   const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
+  const [visibleCount, setVisibleCount] = useState(50);
+
+  useEffect(() => {
+    setVisibleCount(50);
+  }, [deferredSearch, balanceFilter, categoryFilter, sortBy, viewMode]);
 
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     const list = summaries.filter((s) => {
       if (categoryFilter !== 'all' && s.contact.category !== categoryFilter) return false;
       if (balanceFilter === 'receivable' && s.netBalance <= 0) return false;
@@ -82,7 +89,10 @@ export function ContactsView({
           return Math.abs(b.netBalance) - Math.abs(a.netBalance);
       }
     });
-  }, [summaries, search, balanceFilter, categoryFilter, sortBy]);
+  }, [summaries, deferredSearch, balanceFilter, categoryFilter, sortBy]);
+
+  const visibleItems = useMemo(() => filtered.slice(0, visibleCount), [filtered, visibleCount]);
+  const remainingCount = filtered.length - visibleItems.length;
 
   const filterTabs: { id: BalanceFilter; label: string }[] = [
     { id: 'all', label: 'الكل' },
@@ -142,12 +152,24 @@ export function ContactsView({
           <div className="relative flex-1">
             <Search className="w-4 h-4 text-slate-400 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
-              type="text"
+              type="search"
+              enterKeyHint="search"
+              autoComplete="off"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="ابحث بالاسم أو رقم الهاتف أو الملاحظات..."
-              className="w-full pr-10 pl-3.5 py-2 rounded-lg bg-[#f7f5ef] dark:bg-navy-850 border border-[#e4decf] dark:border-navy-700 text-sm text-navy-900 dark:text-[#f4f1e8] focus:outline-none focus:ring-2 focus:ring-gold-500/30 focus:border-gold-500"
+              className="w-full pr-10 pl-9 py-2 rounded-lg bg-[#f7f5ef] dark:bg-navy-850 border border-[#e4decf] dark:border-navy-700 text-sm text-navy-900 dark:text-[#f4f1e8] focus:outline-none focus:ring-2 focus:ring-gold-500/30 focus:border-gold-500 [&::-webkit-search-cancel-button]:hidden"
             />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                aria-label="مسح البحث"
+                className="p-1 rounded-md text-slate-400 hover:text-navy-900 dark:hover:text-[#f4f1e8] absolute left-2 top-1/2 -translate-y-1/2 transition-colors"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
@@ -248,8 +270,8 @@ export function ContactsView({
         <div className="bg-white dark:bg-navy-900 border border-[#e4decf] dark:border-navy-800 rounded-2xl overflow-hidden w-full">
           {/* Mobile edge-to-edge ledger list (no horizontal scroll) */}
           <div className="md:hidden divide-y divide-[#ece7da] dark:divide-navy-800">
-            {filtered.map((s) => (
-              <div key={s.contact.id} className="p-4 space-y-3">
+            {visibleItems.map((s) => (
+              <div key={s.contact.id} className="cv-auto p-4 space-y-3">
                 <button
                   type="button"
                   onClick={() => onOpenContact(s.contact.id)}
@@ -339,7 +361,7 @@ export function ContactsView({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#ece7da] dark:divide-navy-800">
-                {filtered.map((s) => (
+                {visibleItems.map((s) => (
                   <tr
                     key={s.contact.id}
                     className="hover:bg-[#f7f5ef] dark:hover:bg-navy-850/80 transition-colors"
@@ -431,10 +453,10 @@ export function ContactsView({
         </div>
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-4">
-          {filtered.map((s) => (
+          {visibleItems.map((s) => (
             <div
               key={s.contact.id}
-              className="bg-white dark:bg-navy-900 border border-[#e4decf] dark:border-navy-800 rounded-2xl p-5 flex flex-col justify-between gap-4 hover:border-gold-500/40 transition-colors"
+              className="cv-auto bg-white dark:bg-navy-900 border border-[#e4decf] dark:border-navy-800 rounded-2xl p-5 flex flex-col justify-between gap-4 hover:border-gold-500/40 transition-colors"
             >
               <button
                 type="button"
@@ -509,6 +531,18 @@ export function ContactsView({
               </div>
             </div>
           ))}
+        </div>
+      )}
+
+      {remainingCount > 0 && (
+        <div className="flex justify-center pt-1">
+          <button
+            type="button"
+            onClick={() => setVisibleCount((prev) => prev + 50)}
+            className="btn-press px-5 py-2.5 rounded-xl border border-gold-500/40 bg-white dark:bg-navy-900 hover:bg-gold-500/10 text-sm font-semibold text-navy-900 dark:text-gold-200 transition-colors"
+          >
+            عرض المزيد (متبقي {remainingCount})
+          </button>
         </div>
       )}
     </div>

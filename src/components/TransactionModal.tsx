@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   ArrowDownLeft,
   ArrowUpRight,
@@ -30,6 +30,8 @@ import {
   roundMoney,
   todayISO,
 } from '../lib/format';
+import { formatAmountInput, parseAmountInput } from '../lib/amountText';
+import { AmountInput } from './AmountInput';
 
 export interface SingleTransactionInput {
   contactId: string;
@@ -65,6 +67,7 @@ interface TransactionModalProps {
   defaultAmount?: number;
   defaultDescription?: string;
   editingTransaction?: LedgerTransaction | null;
+  currencyCode?: string;
   currencySymbol: string;
   defaultDueDays: number;
   onClose: () => void;
@@ -141,6 +144,19 @@ const INTERVAL_PRESETS = [
   { label: 'شهري (30 يوم)', value: 30 },
 ];
 
+function LiveClockText() {
+  const [nowISO, setNowISO] = useState(() => new Date().toISOString());
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setNowISO(new Date().toISOString());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  return <>{formatDateTimeArabic(nowISO)}</>;
+}
+
 export function TransactionModal({
   open,
   contacts,
@@ -150,6 +166,7 @@ export function TransactionModal({
   defaultAmount,
   defaultDescription,
   editingTransaction,
+  currencyCode,
   currencySymbol,
   defaultDueDays,
   onClose,
@@ -169,25 +186,30 @@ export function TransactionModal({
   const [installmentCount, setInstallmentCount] = useState('4');
   const [intervalDays, setIntervalDays] = useState('30');
   const [firstDueDate, setFirstDueDate] = useState(addDaysISO(todayISO(), 30));
-  const [liveNowISO, setLiveNowISO] = useState(() => new Date().toISOString());
 
   const [error, setError] = useState('');
+  const wasOpenRef = useRef(false);
+  const lastEditingIdRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (!open || editingTransaction) return;
-    setLiveNowISO(new Date().toISOString());
-    const id = window.setInterval(() => {
-      setLiveNowISO(new Date().toISOString());
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, [open, editingTransaction]);
+    if (!open) {
+      wasOpenRef.current = false;
+      lastEditingIdRef.current = null;
+      return;
+    }
 
-  useEffect(() => {
-    if (!open) return;
+    const editingId = editingTransaction?.id ?? null;
+    const justOpened = !wasOpenRef.current;
+    const switchedTarget = lastEditingIdRef.current !== editingId;
+    if (!justOpened && !switchedTarget) return;
+
+    wasOpenRef.current = true;
+    lastEditingIdRef.current = editingId;
+
     if (editingTransaction) {
       setContactId(editingTransaction.contactId);
       setOperationKind(getTransactionOperationKind(editingTransaction));
-      setAmount(String(editingTransaction.amount));
+      setAmount(formatAmountInput(String(editingTransaction.amount)));
       setDescription(editingTransaction.description);
       setDate(editingTransaction.date);
       setPaymentMethod(editingTransaction.paymentMethod);
@@ -200,7 +222,11 @@ export function TransactionModal({
         (defaultType === 'debit' ? 'for_you_debt' : 'for_you_payment');
       setContactId(defaultContactId || contacts[0]?.id || '');
       setOperationKind(initialKind);
-      setAmount(defaultAmount && defaultAmount > 0 ? String(roundMoney(defaultAmount)) : '');
+      setAmount(
+        defaultAmount && defaultAmount > 0
+          ? formatAmountInput(String(roundMoney(defaultAmount)))
+          : '',
+      );
       setDescription(defaultDescription ?? '');
       setDate(today);
       setPaymentMethod('cash');
@@ -208,7 +234,7 @@ export function TransactionModal({
       setNotes('');
       setInstallmentCount('4');
       setIntervalDays('30');
-      setFirstDueDate(addDaysISO(today, 30));
+      setFirstDueDate(addDaysISO(today, Math.max(1, defaultDueDays || 30)));
     }
     setError('');
   }, [
@@ -223,13 +249,30 @@ export function TransactionModal({
     defaultDueDays,
   ]);
 
+  useEffect(() => {
+    if (!open || editingTransaction) return;
+    if (contacts.length === 0) return;
+    if (!contactId || !contacts.some((c) => c.id === contactId)) {
+      setContactId(defaultContactId && contacts.some((c) => c.id === defaultContactId) ? defaultContactId : contacts[0].id);
+    }
+  }, [open, editingTransaction, contacts, contactId, defaultContactId]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
   const isInstallment =
     !editingTransaction &&
     (operationKind === 'for_you_installment' || operationKind === 'on_you_installment');
 
   const schedulePreview = useMemo(() => {
     if (!isInstallment) return [];
-    const total = roundMoney(Number(amount));
+    const total = roundMoney(parseAmountInput(amount));
     const count = Math.floor(Number(installmentCount));
     const interval = Math.floor(Number(intervalDays));
     if (
@@ -266,7 +309,7 @@ export function TransactionModal({
       setError('يرجى اختيار الحساب أولاً.');
       return;
     }
-    const parsedAmount = roundMoney(Number(amount));
+    const parsedAmount = roundMoney(parseAmountInput(amount));
     if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
       setError('يرجى إدخال مبلغ صحيح أكبر من صفر.');
       return;
@@ -331,9 +374,7 @@ export function TransactionModal({
     onClose();
   };
 
-  const singleOptions = editingTransaction
-    ? SINGLE_OPERATIONS
-    : SINGLE_OPERATIONS;
+  const singleOptions = SINGLE_OPERATIONS;
 
   const scheduleSum = roundMoney(
     schedulePreview.reduce((acc, item) => acc + item.amount, 0),
@@ -368,7 +409,7 @@ export function TransactionModal({
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-5 sm:p-6 space-y-4 overflow-y-auto">
+        <form onSubmit={handleSubmit} className="modal-scroll p-5 sm:p-6 space-y-4 overflow-y-auto">
           {error && (
             <div className="px-3.5 py-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-sm">
               {error}
@@ -465,19 +506,18 @@ export function TransactionModal({
                   : `المبلغ (${currencySymbol})`}{' '}
                 <span className="text-rose-500">*</span>
               </label>
-              <input
+              <AmountInput
                 id="tx-amount"
-                type="number"
-                min="0.01"
-                step="0.01"
-                dir="ltr"
                 value={amount}
-                onChange={(e) => {
-                  setAmount(e.target.value);
+                onChange={(formatted) => {
+                  setAmount(formatted);
                   if (error) setError('');
                 }}
-                placeholder="0.00"
+                currencyCode={currencyCode}
+                currencySymbol={currencySymbol}
+                placeholder="0"
                 autoFocus
+                enterKeyHint="next"
                 className="w-full px-3.5 py-2.5 rounded-lg bg-[#f7f5ef] dark:bg-navy-850 border border-[#e4decf] dark:border-navy-700 text-navy-900 dark:text-[#f4f1e8] text-sm font-mono tabular-nums font-semibold text-left focus:outline-none focus:ring-2 focus:ring-gold-500/30 focus:border-gold-500"
               />
             </div>
@@ -502,6 +542,9 @@ export function TransactionModal({
                   <input
                     id="inst-count"
                     type="number"
+                    inputMode="numeric"
+                    autoComplete="off"
+                    enterKeyHint="next"
                     min="2"
                     max="60"
                     dir="ltr"
@@ -520,6 +563,9 @@ export function TransactionModal({
                   <input
                     id="inst-interval"
                     type="number"
+                    inputMode="numeric"
+                    autoComplete="off"
+                    enterKeyHint="next"
                     min="1"
                     max="365"
                     dir="ltr"
@@ -610,6 +656,8 @@ export function TransactionModal({
             <input
               id="tx-description"
               type="text"
+              autoComplete="off"
+              enterKeyHint="next"
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               placeholder={
@@ -642,7 +690,7 @@ export function TransactionModal({
                           ? ` · ${formatTimeArabic(editingTransaction.createdAt)}`
                           : ''
                       }`
-                    : formatDateTimeArabic(liveNowISO)}
+                    : <LiveClockText />}
                 </p>
               </div>
             </div>
@@ -690,6 +738,10 @@ export function TransactionModal({
               <input
                 id="tx-ref"
                 type="text"
+                autoComplete="off"
+                autoCorrect="off"
+                spellCheck={false}
+                enterKeyHint="done"
                 dir="ltr"
                 value={reference}
                 onChange={(e) => setReference(e.target.value)}

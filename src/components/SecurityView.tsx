@@ -25,10 +25,18 @@ import {
   type SecurityConfig,
   type SecurityMethod,
 } from '../lib/securityLock';
+import { CloudSyncCard, type CloudSyncUIState } from './CloudSyncCard';
 
 interface SecurityViewProps {
   config: SecurityConfig;
   merchantName?: string;
+  cloud?: CloudSyncUIState;
+  onCloudConnect?: () => void;
+  onCloudDisconnect?: () => void;
+  onCloudToggleAutoSync?: (enabled: boolean) => void;
+  onCloudSyncNow?: () => void;
+  onCloudRequestRestore?: () => void;
+  onCloudConfirmInitialUpload?: () => void;
   onUpdateConfig: (next: SecurityConfig) => void;
   onRequireVerification: (description: string, onVerified: () => void) => void;
   onLockNow: () => void;
@@ -38,6 +46,13 @@ interface SecurityViewProps {
 export function SecurityView({
   config,
   merchantName,
+  cloud,
+  onCloudConnect,
+  onCloudDisconnect,
+  onCloudToggleAutoSync,
+  onCloudSyncNow,
+  onCloudRequestRestore,
+  onCloudConfirmInitialUpload,
   onUpdateConfig,
   onRequireVerification,
   onLockNow,
@@ -286,10 +301,10 @@ export function SecurityView({
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
           <h1 className="font-display text-2xl sm:text-3xl font-bold text-navy-900 dark:text-[#f4f1e8]">
-            الحماية والأمان
+            الحماية والمزامنة السحابية
           </h1>
           <p className="text-sm text-slate-500 dark:text-[#8ea0b3] mt-1">
-            تحكّم بحماية فتح التطبيق وتعديل أو حذف بيانات العملاء عبر بصمة الإصبع أو كلمة مرور خاصة بك
+            اربط حسابك بـ Google Drive للنسخ التلقائي وتحكّم بحماية التطبيق عبر البصمة أو كلمة المرور
           </p>
         </div>
 
@@ -316,6 +331,26 @@ export function SecurityView({
           </span>
         </div>
       </div>
+
+      {/* Google Drive Cloud Sync (available to all activated accounts) */}
+      {cloud &&
+        onCloudConnect &&
+        onCloudDisconnect &&
+        onCloudToggleAutoSync &&
+        onCloudSyncNow &&
+        onCloudRequestRestore &&
+        onCloudConfirmInitialUpload && (
+          <CloudSyncCard
+            id="cloud-sync-section"
+            cloud={cloud}
+            onConnect={onCloudConnect}
+            onDisconnect={onCloudDisconnect}
+            onToggleAutoSync={onCloudToggleAutoSync}
+            onSyncNow={onCloudSyncNow}
+            onRequestRestore={onCloudRequestRestore}
+            onConfirmInitialUpload={onCloudConfirmInitialUpload}
+          />
+        )}
 
       {/* Master Protection Card */}
       <section className="bg-white dark:bg-navy-900 border border-gold-500/35 dark:border-gold-500/30 rounded-2xl p-6 space-y-5 shadow-sm">

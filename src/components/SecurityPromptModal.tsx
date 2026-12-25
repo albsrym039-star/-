@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   Eye,
   EyeOff,
@@ -45,10 +45,12 @@ export function SecurityPromptModal({
   const [error, setError] = useState<string | null>(null);
   const [verifyingPwd, setVerifyingPwd] = useState(false);
   const [verifyingBio, setVerifyingBio] = useState(false);
+  const sessionSeqRef = useRef(0);
 
   const factors = getActiveAuthFactors(config);
 
   useEffect(() => {
+    sessionSeqRef.current += 1;
     if (open) {
       setPasswordInput('');
       setShowPassword(false);
@@ -75,9 +77,11 @@ export function SecurityPromptModal({
       setError('يرجى إدخال كلمة مرور الحماية.');
       return;
     }
+    const seq = sessionSeqRef.current;
     setVerifyingPwd(true);
     setError(null);
     const ok = await verifyProtectionPassword(config, passwordInput);
+    if (sessionSeqRef.current !== seq) return;
     setVerifyingPwd(false);
     if (!ok) {
       setError('كلمة مرور الحماية غير صحيحة. حاول مرة أخرى.');
@@ -92,9 +96,11 @@ export function SecurityPromptModal({
       setError('لم يتم ربط بصمة الإصبع بعد.');
       return;
     }
+    const seq = sessionSeqRef.current;
     setVerifyingBio(true);
     setError(null);
     const res = await verifyBiometricCredential(config.biometricCredentialId);
+    if (sessionSeqRef.current !== seq) return;
     setVerifyingBio(false);
     if (!res.ok) {
       setError(res.error ?? 'تعذّر التحقق ببصمة الإصبع.');

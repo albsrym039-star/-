@@ -38,7 +38,7 @@
 
   html {
     font-family: var(--font-sans);
-    scroll-behavior: smooth;
+    -webkit-text-size-adjust: 100%;
   }
 
   h1, h2, h3, .font-display {
@@ -48,18 +48,41 @@
   input, select, textarea, button {
     font-family: inherit;
   }
+
+  button, a, select, input, textarea, [role="button"] {
+    -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
+  }
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
 
-/* Signature Midnight Navy subtle atmospheric backdrop matching the logo */
+.modal-scroll {
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+.cv-auto {
+  content-visibility: auto;
+  contain-intrinsic-size: 0 76px;
+}
+
+/* Signature Midnight Navy subtle atmospheric backdrop on GPU-composited fixed layer */
 .dark body {
+  position: relative;
+}
+
+.dark body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: -1;
   background-image:
     radial-gradient(ellipse 80% 45% at 15% -10%, rgba(201, 162, 63, 0.08), transparent 60%),
     radial-gradient(ellipse 70% 50% at 90% 10%, rgba(33, 66, 102, 0.28), transparent 65%);
-  background-attachment: fixed;
 }
 
 /* Refined live motion & tactile interaction system */
@@ -137,23 +160,23 @@
 }
 
 .animate-view-enter {
-  animation: viewEnter 0.26s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: viewEnter 0.18s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .animate-modal-enter {
-  animation: modalEnter 0.22s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: modalEnter 0.18s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .animate-backdrop-enter {
-  animation: backdropEnter 0.18s ease-out both;
+  animation: backdropEnter 0.14s ease-out both;
 }
 
 .animate-drawer-enter {
-  animation: drawerEnterRtl 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: drawerEnterRtl 0.2s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .animate-toast-enter {
-  animation: toastEnter 0.26s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: toastEnter 0.2s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .animate-toast-progress {
@@ -333,6 +356,10 @@
     font-size: 11pt !important;
   }
 
+  .dark body::before {
+    display: none !important;
+  }
+
   .no-print {
     display: none !important;
   }
@@ -345,6 +372,26 @@
     background: #ffffff !important;
     border: 1px solid #cbd5e1 !important;
     box-shadow: none !important;
+  }
+
+  body.printing-qr * {
+    visibility: hidden !important;
+  }
+
+  body.printing-qr .qr-print-area,
+  body.printing-qr .qr-print-area * {
+    visibility: visible !important;
+  }
+
+  body.printing-qr .qr-print-area {
+    position: fixed !important;
+    inset: 0 !important;
+    margin: auto !important;
+    width: fit-content !important;
+    height: fit-content !important;
+    background: #07111c !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
   }
 }
 

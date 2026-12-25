@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>تحميل وتثبيت — دفتر الديون الذكي</title>
+    <meta name="description" content="صفحة التحميل والتثبيت المباشر لتطبيق دفتر الديون الذكي — المطور للبرمجيات." />
+    <meta name="theme-color" content="#07111c" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="دفتر الديون الذكي" />
+    <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        min-height: 100dvh;
+        font-family: 'IBM Plex Sans Arabic', system-ui, -apple-system, 'Segoe UI', Tahoma, Arial, sans-serif;
+        background: radial-gradient(circle at 50% 0%, rgba(201, 162, 63, 0.16), transparent 48%), #07111c;
+        color: #f4f1e8;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        padding: 20px 16px;
+        line-height: 1.6;
+      }
+      .card {
+        width: 100%;
+        max-width: 440px;
+        background: rgba(12, 26, 42, 0.96);
+        border: 1px solid rgba(201, 162, 63, 0.35);
+        border-radius: 24px;
+        padding: 28px 22px;
+        box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+        text-align: center;
+      }
+      .logo {
+        width: 84px;
+        height: 84px;
+        border-radius: 20px;
+        border: 1px solid rgba(201, 162, 63, 0.5);
+        box-shadow: 0 0 32px rgba(201, 162, 63, 0.25);
+        object-fit: cover;
+        margin-bottom: 14px;
+      }
+      h1 {
+        margin: 0;
+        font-size: 1.45rem;
+        color: #f4f1e8;
+      }
+      .brand {
+        margin: 4px 0 14px;
+        font-size: 0.85rem;
+        color: #c9a23f;
+        font-weight: 600;
+      }
+      .desc {
+        margin: 0 0 20px;
+        font-size: 0.88rem;
+        color: #a9bacd;
+      }
+      .actions {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .btn {
+        width: 100%;
+        border: none;
+        border-radius: 14px;
+        padding: 13px 16px;
+        font-size: 0.95rem;
+        font-weight: 700;
+        font-family: inherit;
+        cursor: pointer;
+        text-decoration: none;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        transition: transform 0.12s ease, opacity 0.15s ease;
+      }
+      .btn:active {
+        transform: scale(0.98);
+      }
+      .btn-emerald {
+        background: #059669;
+        color: #ffffff;
+      }
+      .btn-gold {
+        background: #c9a23f;
+        color: #07111c;
+      }
+      .btn-outline {
+        background: rgba(255, 255, 255, 0.04);
+        color: #e8e3d5;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+      }
+      .notice {
+        margin-top: 14px;
+        padding: 12px 14px;
+        border-radius: 14px;
+        font-size: 0.82rem;
+        text-align: right;
+        background: rgba(201, 162, 63, 0.1);
+        border: 1px solid rgba(201, 162, 63, 0.35);
+        color: #f3e4b2;
+      }
+      .steps {
+        margin-top: 16px;
+        text-align: right;
+        border-top: 1px solid rgba(255, 255, 255, 0.1);
+        padding-top: 14px;
+      }
+      .steps h2 {
+        margin: 0 0 8px;
+        font-size: 0.88rem;
+        color: #e8cf86;
+      }
+      .steps ol {
+        margin: 0;
+        padding-right: 20px;
+        font-size: 0.82rem;
+        color: #cbd5e1;
+      }
+      .steps li {
+        margin-bottom: 6px;
+      }
+      .status {
+        margin-top: 10px;
+        font-size: 0.8rem;
+        color: #6ee7b7;
+        min-height: 20px;
+      }
+      .hidden {
+        display: none !important;
+      }
+      .footer {
+        margin-top: 18px;
+        font-size: 0.78rem;
+        color: #8295ab;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+      .footer a {
+        color: #c9a23f;
+        text-decoration: none;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="card">
+      <img src="/pwa-192x192.png" alt="شعار دفتر الديون الذكي" class="logo" />
+      <h1>دفتر الديون الذكي</h1>
+      <p class="brand">المطور للبرمجيات</p>
+      <p class="desc">
+        تطبيق متكامل لإدارة الديون والحسابات والعملاء والموردين مع كشوفات حساب وتذكيرات واتساب وحماية ببصمة الإصبع.
+      </p>
+
+      <div class="actions">
+        <button id="installBtn" type="button" class="btn btn-emerald hidden">
+          تثبيت التطبيق الآن مباشرةً
+        </button>
+
+        <a id="apkBtn" href="#" download rel="noopener noreferrer" class="btn btn-emerald hidden">
+          تحميل ملف التطبيق (APK) مباشرة
+        </a>
+
+        <a id="chromeBtn" href="#" class="btn btn-gold hidden">
+          فتح في متصفح Chrome للتثبيت المباشر
+        </a>
+
+        <a href="/" class="btn btn-gold">
+          الدخول إلى التطبيق
+        </a>
+
+        <button id="copyBtn" type="button" class="btn btn-outline">
+          نسخ رابط التحميل للمشاركة
+        </button>
+      </div>
+
+      <div id="installedBadge" class="notice hidden">
+        التطبيق مثبّت بالفعل على جهازك. اضغط «الدخول إلى التطبيق» للبدء.
+      </div>
+
+      <div id="inAppNotice" class="notice hidden">
+        تم فتح الرابط داخل متصفح داخلي (مثل واتساب أو تيليجرام). اضغط «فتح في متصفح Chrome للتثبيت المباشر» أعلاه لظهور نافذة التثبيت الفوري.
+      </div>
+
+      <div id="stepsBox" class="steps">
+        <h2 id="stepsTitle">خطوات التثبيت على جهازك</h2>
+        <ol id="stepsList"></ol>
+      </div>
+
+      <div id="statusMsg" class="status" role="status" aria-live="polite"></div>
+
+      <div class="footer">
+        <a href="/privacy.html">سياسة الخصوصية</a>
+        <span>·</span>
+        <span>© 2026 المطور للبرمجيات</span>
+      </div>
+    </main>
+
+    <script>
+      (function () {
+        var installBtn = document.getElementById('installBtn');
+        var apkBtn = document.getElementById('apkBtn');
+        var chromeBtn = document.getElementById('chromeBtn');
+        var copyBtn = document.getElementById('copyBtn');
+        var installedBadge = document.getElementById('installedBadge');
+        var inAppNotice = document.getElementById('inAppNotice');
+        var stepsTitle = document.getElementById('stepsTitle');
+        var stepsList = document.getElementById('stepsList');
+        var statusMsg = document.getElementById('statusMsg');
+
+        var ua = navigator.userAgent || '';
+        var isAndroid = /Android/i.test(ua);
+        var isIOS = /iPad|iPhone|iPod/i.test(ua);
+        var isInApp = /FBAN|FBAV|Instagram|WhatsApp|Telegram|Line|Snapchat|Twitter|MicroMessenger|\bwv\)/i.test(ua);
+        var isStandalone =
+          (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) ||
+          navigator.standalone === true;
+
+        function safeHttpUrl(raw) {
+          if (!raw) return '';
+          try {
+            var u = new URL(raw.trim());
+            if (u.protocol === 'https:' || u.protocol === 'http:') return u.toString();
+          } catch (e) {}
+          return '';
+        }
+
+        // Support optional ?apk=<url> or saved Developer APK URL from localStorage
+        var apkUrl = '';
+        try {
+          var params = new URLSearchParams(window.location.search);
+          apkUrl = safeHttpUrl(params.get('apk') || '');
+          if (!apkUrl) {
+            var rawAuth = window.localStorage.getItem('smart_debt_auth_v1');
+            if (rawAuth) {
+              var parsedAuth = JSON.parse(rawAuth);
+              apkUrl = safeHttpUrl(parsedAuth && parsedAuth.apkDownloadUrl);
+            }
+          }
+        } catch (e) {}
+
+        if (apkUrl) {
+          apkBtn.href = apkUrl;
+          apkBtn.classList.remove('hidden');
+        }
+
+        if (isStandalone) {
+          installedBadge.classList.remove('hidden');
+        }
+
+        if (isAndroid && isInApp && !isStandalone) {
+          try {
+            var parsed = new URL(window.location.href);
+            var scheme = parsed.protocol.slice(0, -1);
+            var path = parsed.host + parsed.pathname + parsed.search + parsed.hash;
+            var fallback = encodeURIComponent(parsed.toString());
+            chromeBtn.href = 'intent://' + path + '#Intent;scheme=' + scheme + ';package=com.android.chrome;S.browser_fallback_url=' + fallback + ';end;';
+            chromeBtn.classList.remove('hidden');
+            inAppNotice.classList.remove('hidden');
+          } catch (e) {}
+        }
+
+        // Populate platform-specific steps safely using textContent
+        var steps = [];
+        if (isIOS) {
+          stepsTitle.textContent = 'خطوات التثبيت على آيفون / آيباد (Safari)';
+          steps = [
+            'اضغط على زر المشاركة (المربع مع السهم للأعلى) في متصفح Safari.',
+            'اختر «إضافة إلى الشاشة الرئيسية» ثم اضغط «إضافة».'
+          ];
+        } else if (isAndroid) {
+          stepsTitle.textContent = 'خطوات التثبيت على أندرويد (Chrome)';
+          steps = [
+            'اضغط على قائمة النقاط الثلاث (⋮) أعلى متصفح Chrome.',
+            'اختر «تثبيت التطبيق» أو «إضافة إلى الشاشة الرئيسية».'
+          ];
+        } else {
+          stepsTitle.textContent = 'خطوات التثبيت على الحاسوب (Chrome / Edge)';
+          steps = [
+            'اضغط أيقونة التثبيت في شريط العنوان أعلى المتصفح.',
+            'أكّد التثبيت ليظهر التطبيق في نافذة مستقلة على جهازك.'
+          ];
+        }
+        steps.forEach(function (text) {
+          var li = document.createElement('li');
+          li.textContent = text;
+          stepsList.appendChild(li);
+        });
+
+        // Register zero-cache install-only Service Worker
+        if ('serviceWorker' in navigator && window.isSecureContext) {
+          var registerSw = function () {
+            navigator.serviceWorker.register('/sw.js', { scope: '/', updateViaCache: 'none' }).catch(function () {});
+          };
+          if (document.readyState === 'complete') {
+            registerSw();
+          } else {
+            window.addEventListener('load', registerSw, { once: true });
+          }
+        }
+
+        // Capture native install prompt
+        var deferredPrompt = null;
+        window.addEventListener('beforeinstallprompt', function (e) {
+          e.preventDefault();
+          deferredPrompt = e;
+          installBtn.classList.remove('hidden');
+        });
+
+        window.addEventListener('appinstalled', function () {
+          deferredPrompt = null;
+          installBtn.classList.add('hidden');
+          installedBadge.classList.remove('hidden');
+          statusMsg.textContent = 'تم تثبيت التطبيق على جهازك بنجاح!';
+        });
+
+        installBtn.addEventListener('click', function () {
+          if (!deferredPrompt) return;
+          var promptEvent = deferredPrompt;
+          deferredPrompt = null;
+          promptEvent.prompt().then(function () {
+            return promptEvent.userChoice;
+          }).then(function (choice) {
+            if (choice && choice.outcome === 'accepted') {
+              statusMsg.textContent = 'جاري تثبيت التطبيق على جهازك...';
+              installBtn.classList.add('hidden');
+            }
+          }).catch(function () {});
+        });
+
+        copyBtn.addEventListener('click', function () {
+          var shareUrl = window.location.href;
+          var done = function () {
+            statusMsg.textContent = 'تم نسخ رابط التحميل بنجاح!';
+            setTimeout(function () { statusMsg.textContent = ''; }, 2500);
+          };
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(shareUrl).then(done).catch(function () {
+              statusMsg.textContent = shareUrl;
+            });
+          } else {
+            var ta = document.createElement('textarea');
+            ta.value = shareUrl;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            try {
+              document.execCommand('copy');
+              done();
+            } catch (e) {}
+            document.body.removeChild(ta);
+          }
+        });
+      })();
+    </script>
+  </body>
+</html>

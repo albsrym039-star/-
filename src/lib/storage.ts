@@ -13,7 +13,7 @@ import {
   LEGACY_DEFAULT_BUSINESS_NAME,
 } from './sampleData';
 
-const DB_NAME = 'smart_debt_ledger_db';
+const LEGACY_DB_NAME = 'smart_debt_ledger_db';
 const DB_VERSION = 2; // Upgraded to normalized multi-store schema for large-scale capacity
 
 const STORE_LEGACY_MAIN = 'ledger';
@@ -25,8 +25,11 @@ const STORE_SNAPSHOTS = 'snapshots';
 const MAIN_KEY = 'current';
 const META_KEY_STATE = 'state';
 
-const LS_MIRROR_KEY = 'smart_debt_ledger_mirror_v2';
-const LS_SNAPSHOTS_KEY = 'smart_debt_ledger_snapshots_v2';
+const LEGACY_LS_MIRROR_KEY = 'smart_debt_ledger_mirror_v2';
+const LEGACY_LS_SNAPSHOTS_KEY = 'smart_debt_ledger_snapshots_v2';
+const LEGACY_OPFS_BACKUP_FILENAME = 'smart_debt_ledger_backup.json';
+const LEGACY_MIGRATION_FLAG_KEY = 'smart_debt_legacy_migrated_to_scope_v1';
+
 const LS_SAFE_LIMIT_BYTES = 3.5 * 1024 * 1024; // Avoid crashing localStorage (~5MB cap)
 const MAX_SNAPSHOTS = 6;
 const CHANNEL_NAME = 'smart_debt_ledger_sync';
@@ -34,7 +37,53 @@ const CHANNEL_NAME = 'smart_debt_ledger_sync';
 // 100 GB logical ceiling requested by the user (actual writable capacity depends on device & browser quota)
 export const TARGET_CAPACITY_BYTES = 100 * 1024 * 1024 * 1024;
 
-const OPFS_BACKUP_FILENAME = 'smart_debt_ledger_backup.json';
+export function normalizeStorageScope(scopeKey?: string | null): string {
+  const cleaned = (scopeKey ?? '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 64);
+  return cleaned || 'primary';
+}
+
+export function getScopedDbName(scopeKey?: string | null): string {
+  return `${LEGACY_DB_NAME}__${normalizeStorageScope(scopeKey)}`;
+}
+
+export function getScopedMirrorKey(scopeKey?: string | null): string {
+  return `${LEGACY_LS_MIRROR_KEY}__${normalizeStorageScope(scopeKey)}`;
+}
+
+export function getScopedSnapshotsKey(scopeKey?: string | null): string {
+  return `${LEGACY_LS_SNAPSHOTS_KEY}__${normalizeStorageScope(scopeKey)}`;
+}
+
+export function getScopedOpfsFilename(scopeKey?: string | null): string {
+  return `smart_debt_ledger_backup__${normalizeStorageScope(scopeKey)}.json`;
+}
+
+export interface LoadDatabaseOptions {
+  /** Copy unscoped legacy database once into this scope if this scope has no data yet. */
+  migrateLegacy?: boolean;
+  /** Seed Arabic demo contacts when creating a brand-new database (false = clean empty ledger). */
+  seedSample?: boolean;
+  /** Optional default settings applied when initializing a brand-new empty ledger. */
+  initialSettings?: Partial<LedgerSettings>;
+}
+
+export function createEmptyDatabase(customSettings?: Partial<LedgerSettings>): LedgerDatabase {
+  const now = new Date().toISOString();
+  return {
+    schemaVersion: DB_VERSION,
+    contacts: [],
+    transactions: [],
+    settings: sanitizeSettings({
+      ...DEFAULT_SETTINGS,
+      ...(customSettings ?? {}),
+    }),
+    lastSavedAt: now,
+    initialized: true,
+  };
+}
 
 interface StoredMetaState {
   schemaVersion: number;
@@ -267,13 +316,13 @@ export function validateAndNormalizeDatabase(raw: unknown): LedgerDatabase | nul
   };
 }
 
-function openIndexedDB(): Promise<IDBDatabase | null> {
+function openIndexedDB(dbName: string): Promise<IDBDatabase | null> {
   if (typeof window === 'undefined' || !('indexedDB' in window)) {
     return Promise.resolve(null);
   }
   return new Promise((resolve) => {
     try {
-      const req = window.indexedDB.open(DB_NAME, DB_VERSION);
+      const req = window.indexedDB.open(dbName, DB_VERSION);
       req.onupgradeneeded = () => {
         const db = req.result;
 
@@ -329,8 +378,11 @@ function idbGetKey<T>(store: IDBObjectStore, key: IDBValidKey): Promise<T | unde
   });
 }
 
-async function idbGetNormalized(): Promise<{ data: LedgerDatabase | null; migratedFromV1: boolean }> {
-  const db = await openIndexedDB();
+async function idbGetNormalizedByName(
+  dbName: string,
+  persistLegacyUpgrade = true,
+): Promise<{ data: LedgerDatabase | null; migratedFromV1: boolean }> {
+  const db = await openIndexedDB(dbName);
   if (!db) return { data: null, migratedFromV1: false };
 
   try {
@@ -365,7 +417,9 @@ async function idbGetNormalized(): Promise<{ data: LedgerDatabase | null; migrat
     if (legacyRaw) {
       const migrated = validateAndNormalizeDatabase(legacyRaw);
       if (migrated) {
-        await idbPutNormalized(migrated);
+        if (persistLegacyUpgrade) {
+          await idbPutNormalizedByName(dbName, migrated);
+        }
         return { data: migrated, migratedFromV1: true };
       }
     }
@@ -377,8 +431,8 @@ async function idbGetNormalized(): Promise<{ data: LedgerDatabase | null; migrat
   }
 }
 
-async function idbPutNormalized(data: LedgerDatabase): Promise<boolean> {
-  const db = await openIndexedDB();
+async function idbPutNormalizedByName(dbName: string, data: LedgerDatabase): Promise<boolean> {
+  const db = await openIndexedDB(dbName);
   if (!db) return false;
   return new Promise((resolve) => {
     try {
@@ -428,8 +482,8 @@ async function idbPutNormalized(data: LedgerDatabase): Promise<boolean> {
   });
 }
 
-async function idbGetSnapshots(): Promise<RecoverySnapshot[]> {
-  const db = await openIndexedDB();
+async function idbGetSnapshotsByName(dbName: string): Promise<RecoverySnapshot[]> {
+  const db = await openIndexedDB(dbName);
   if (!db) return [];
   return new Promise((resolve) => {
     try {
@@ -453,8 +507,11 @@ async function idbGetSnapshots(): Promise<RecoverySnapshot[]> {
   });
 }
 
-async function idbSaveSnapshots(snapshots: RecoverySnapshot[]): Promise<boolean> {
-  const db = await openIndexedDB();
+async function idbSaveSnapshotsByName(
+  dbName: string,
+  snapshots: RecoverySnapshot[],
+): Promise<boolean> {
+  const db = await openIndexedDB(dbName);
   if (!db) return false;
   return new Promise((resolve) => {
     try {
@@ -479,9 +536,9 @@ async function idbSaveSnapshots(snapshots: RecoverySnapshot[]): Promise<boolean>
   });
 }
 
-function lsGetMain(): LedgerDatabase | null {
+function lsGetMainByKey(mirrorKey: string): LedgerDatabase | null {
   try {
-    const raw = window.localStorage.getItem(LS_MIRROR_KEY);
+    const raw = window.localStorage.getItem(mirrorKey);
     if (!raw) return null;
     return validateAndNormalizeDatabase(JSON.parse(raw));
   } catch {
@@ -489,7 +546,10 @@ function lsGetMain(): LedgerDatabase | null {
   }
 }
 
-function lsPutMain(data: LedgerDatabase): { saved: boolean; skippedDueToSize: boolean } {
+function lsPutMainByKey(
+  mirrorKey: string,
+  data: LedgerDatabase,
+): { saved: boolean; skippedDueToSize: boolean } {
   try {
     const serialized = JSON.stringify(data);
     const bytes = new Blob([serialized]).size;
@@ -497,16 +557,16 @@ function lsPutMain(data: LedgerDatabase): { saved: boolean; skippedDueToSize: bo
       // Protect against localStorage ~5MB limit while IndexedDB continues holding full dataset
       return { saved: false, skippedDueToSize: true };
     }
-    window.localStorage.setItem(LS_MIRROR_KEY, serialized);
+    window.localStorage.setItem(mirrorKey, serialized);
     return { saved: true, skippedDueToSize: false };
   } catch {
     return { saved: false, skippedDueToSize: true };
   }
 }
 
-function lsGetSnapshots(): RecoverySnapshot[] {
+function lsGetSnapshotsByKey(snapshotsKey: string): RecoverySnapshot[] {
   try {
-    const raw = window.localStorage.getItem(LS_SNAPSHOTS_KEY);
+    const raw = window.localStorage.getItem(snapshotsKey);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -518,12 +578,12 @@ function lsGetSnapshots(): RecoverySnapshot[] {
   }
 }
 
-function lsPutSnapshots(snapshots: RecoverySnapshot[]): void {
+function lsPutSnapshotsByKey(snapshotsKey: string, snapshots: RecoverySnapshot[]): void {
   try {
     const compact = snapshots.slice(0, 2);
     const raw = JSON.stringify(compact);
     if (raw.length < LS_SAFE_LIMIT_BYTES / 2) {
-      window.localStorage.setItem(LS_SNAPSHOTS_KEY, raw);
+      window.localStorage.setItem(snapshotsKey, raw);
     }
   } catch {
     // Ignore localStorage quota error for secondary snapshot mirror
@@ -538,11 +598,14 @@ export function isOpfsSupported(): boolean {
   );
 }
 
-export async function saveOpfsBackup(data: LedgerDatabase): Promise<boolean> {
+async function saveOpfsBackupByFilename(
+  filename: string,
+  data: LedgerDatabase,
+): Promise<boolean> {
   if (!isOpfsSupported()) return false;
   try {
     const root = await navigator.storage.getDirectory();
-    const fileHandle = await root.getFileHandle(OPFS_BACKUP_FILENAME, { create: true });
+    const fileHandle = await root.getFileHandle(filename, { create: true });
     const writable = await fileHandle.createWritable();
     await writable.write(JSON.stringify(data));
     await writable.close();
@@ -552,17 +615,28 @@ export async function saveOpfsBackup(data: LedgerDatabase): Promise<boolean> {
   }
 }
 
-export async function loadOpfsBackup(): Promise<LedgerDatabase | null> {
+async function loadOpfsBackupByFilename(filename: string): Promise<LedgerDatabase | null> {
   if (!isOpfsSupported()) return null;
   try {
     const root = await navigator.storage.getDirectory();
-    const fileHandle = await root.getFileHandle(OPFS_BACKUP_FILENAME, { create: false });
+    const fileHandle = await root.getFileHandle(filename, { create: false });
     const file = await fileHandle.getFile();
     const text = await file.text();
     return validateAndNormalizeDatabase(JSON.parse(text));
   } catch {
     return null;
   }
+}
+
+export async function saveOpfsBackup(
+  data: LedgerDatabase,
+  scopeKey?: string | null,
+): Promise<boolean> {
+  return saveOpfsBackupByFilename(getScopedOpfsFilename(scopeKey), data);
+}
+
+export async function loadOpfsBackup(scopeKey?: string | null): Promise<LedgerDatabase | null> {
+  return loadOpfsBackupByFilename(getScopedOpfsFilename(scopeKey));
 }
 
 export async function getStoragePersistenceStatus(): Promise<boolean> {
@@ -605,11 +679,11 @@ export async function getBrowserStorageEstimate(): Promise<{
   return { usage: null, quota: null };
 }
 
-function broadcastUpdate(lastSavedAt: string): void {
+function broadcastUpdate(lastSavedAt: string, scope: string): void {
   try {
     if ('BroadcastChannel' in window) {
       const ch = new BroadcastChannel(CHANNEL_NAME);
-      ch.postMessage({ type: 'updated', lastSavedAt });
+      ch.postMessage({ type: 'updated', lastSavedAt, scope });
       ch.close();
     }
   } catch {
@@ -617,13 +691,20 @@ function broadcastUpdate(lastSavedAt: string): void {
   }
 }
 
-export function subscribeToCrossTabUpdates(onUpdate: () => void): () => void {
+export function subscribeToCrossTabUpdates(
+  onUpdate: () => void,
+  scopeKey?: string | null,
+): () => void {
+  const safeScope = normalizeStorageScope(scopeKey);
+  const mirrorKey = getScopedMirrorKey(safeScope);
   let channel: BroadcastChannel | null = null;
   try {
     if ('BroadcastChannel' in window) {
       channel = new BroadcastChannel(CHANNEL_NAME);
       channel.onmessage = (event) => {
-        if (event.data?.type === 'updated') onUpdate();
+        if (event.data?.type === 'updated' && event.data?.scope === safeScope) {
+          onUpdate();
+        }
       };
     }
   } catch {
@@ -631,7 +712,7 @@ export function subscribeToCrossTabUpdates(onUpdate: () => void): () => void {
   }
 
   const handleStorage = (event: StorageEvent) => {
-    if (event.key === LS_MIRROR_KEY) onUpdate();
+    if (event.key === mirrorKey) onUpdate();
   };
   window.addEventListener('storage', handleStorage);
 
@@ -645,68 +726,208 @@ export function subscribeToCrossTabUpdates(onUpdate: () => void): () => void {
   };
 }
 
-export async function loadLedgerDatabase(): Promise<{
+/**
+ * Checks whether an unscoped legacy database exists (IndexedDB, localStorage, or OPFS).
+ * Copies it non-destructively into the requested scope once, guarded by LEGACY_MIGRATION_FLAG_KEY.
+ */
+async function tryMigrateLegacyDatabaseIntoScope(
+  safeScope: string,
+): Promise<{ data: LedgerDatabase | null; snapshotsMigrated: boolean }> {
+  try {
+    if (window.localStorage.getItem(LEGACY_MIGRATION_FLAG_KEY)) {
+      return { data: null, snapshotsMigrated: false };
+    }
+  } catch {
+    return { data: null, snapshotsMigrated: false };
+  }
+
+  const candidates: LedgerDatabase[] = [];
+
+  const legacyLs = lsGetMainByKey(LEGACY_LS_MIRROR_KEY);
+  if (legacyLs) candidates.push(legacyLs);
+
+  // Only probe legacy IndexedDB if the browser already created it or legacy LS exists
+  let legacyIdbExists = Boolean(legacyLs);
+  if (!legacyIdbExists && typeof window !== 'undefined' && 'indexedDB' in window) {
+    const idbApi = window.indexedDB as IDBFactory & {
+      databases?: () => Promise<Array<{ name?: string }>>;
+    };
+    if (typeof idbApi.databases === 'function') {
+      try {
+        const dbs = await idbApi.databases();
+        legacyIdbExists = dbs.some((d) => d?.name === LEGACY_DB_NAME);
+      } catch {
+        legacyIdbExists = true;
+      }
+    } else {
+      legacyIdbExists = true;
+    }
+  }
+
+  if (legacyIdbExists) {
+    const { data: legacyIdb } = await idbGetNormalizedByName(LEGACY_DB_NAME, false);
+    if (legacyIdb) candidates.push(legacyIdb);
+  }
+
+  const legacyOpfs = await loadOpfsBackupByFilename(LEGACY_OPFS_BACKUP_FILENAME);
+  if (legacyOpfs) candidates.push(legacyOpfs);
+
+  let snapshotsMigrated = false;
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => (b.lastSavedAt || '').localeCompare(a.lastSavedAt || ''));
+    const newest = candidates[0];
+    const targetDbName = getScopedDbName(safeScope);
+    const targetMirrorKey = getScopedMirrorKey(safeScope);
+    const targetSnapsKey = getScopedSnapshotsKey(safeScope);
+
+    await idbPutNormalizedByName(targetDbName, newest);
+    lsPutMainByKey(targetMirrorKey, newest);
+
+    // Copy any legacy recovery snapshots non-destructively as well
+    const legacySnaps = legacyIdbExists
+      ? await idbGetSnapshotsByName(LEGACY_DB_NAME)
+      : [];
+    const fallbackLsSnaps = legacySnaps.length > 0 ? legacySnaps : lsGetSnapshotsByKey(LEGACY_LS_SNAPSHOTS_KEY);
+    if (fallbackLsSnaps.length > 0) {
+      await idbSaveSnapshotsByName(targetDbName, fallbackLsSnaps);
+      lsPutSnapshotsByKey(targetSnapsKey, fallbackLsSnaps);
+      snapshotsMigrated = true;
+    }
+
+    try {
+      window.localStorage.setItem(LEGACY_MIGRATION_FLAG_KEY, safeScope);
+    } catch {
+      // ignore storage quota errors
+    }
+    return { data: newest, snapshotsMigrated };
+  }
+
+  // No legacy data found anywhere — mark migration checked so subsequent merchants skip probing
+  try {
+    window.localStorage.setItem(LEGACY_MIGRATION_FLAG_KEY, safeScope);
+  } catch {
+    // ignore storage quota errors
+  }
+  return { data: null, snapshotsMigrated: false };
+}
+
+export async function loadLedgerDatabase(
+  scopeKey?: string | null,
+  options?: LoadDatabaseOptions,
+): Promise<{
   data: LedgerDatabase;
   engine: 'indexeddb' | 'localstorage';
   recoveredFromMirror: boolean;
+  migratedFromLegacy: boolean;
 }> {
+  const safeScope = normalizeStorageScope(scopeKey);
+  const dbName = getScopedDbName(safeScope);
+  const mirrorKey = getScopedMirrorKey(safeScope);
+  const opfsFilename = getScopedOpfsFilename(safeScope);
+
   const [{ data: idbData }, lsData] = await Promise.all([
-    idbGetNormalized(),
-    Promise.resolve(lsGetMain()),
+    idbGetNormalizedByName(dbName),
+    Promise.resolve(lsGetMainByKey(mirrorKey)),
   ]);
 
   if (idbData && lsData) {
     if (lsData.lastSavedAt > idbData.lastSavedAt) {
-      await idbPutNormalized(lsData);
-      return { data: lsData, engine: 'indexeddb', recoveredFromMirror: true };
+      await idbPutNormalizedByName(dbName, lsData);
+      return {
+        data: lsData,
+        engine: 'indexeddb',
+        recoveredFromMirror: true,
+        migratedFromLegacy: false,
+      };
     }
     if (idbData.lastSavedAt > lsData.lastSavedAt) {
-      lsPutMain(idbData);
+      lsPutMainByKey(mirrorKey, idbData);
     }
-    return { data: idbData, engine: 'indexeddb', recoveredFromMirror: false };
+    return {
+      data: idbData,
+      engine: 'indexeddb',
+      recoveredFromMirror: false,
+      migratedFromLegacy: false,
+    };
   }
 
   if (idbData) {
-    lsPutMain(idbData);
-    return { data: idbData, engine: 'indexeddb', recoveredFromMirror: false };
+    lsPutMainByKey(mirrorKey, idbData);
+    return {
+      data: idbData,
+      engine: 'indexeddb',
+      recoveredFromMirror: false,
+      migratedFromLegacy: false,
+    };
   }
 
   if (lsData) {
-    const idbOk = await idbPutNormalized(lsData);
+    const idbOk = await idbPutNormalizedByName(dbName, lsData);
     return {
       data: lsData,
       engine: idbOk ? 'indexeddb' : 'localstorage',
       recoveredFromMirror: true,
+      migratedFromLegacy: false,
     };
   }
 
-  // Fallback recovery from OPFS private file if both IndexedDB and localStorage were cleared
-  const opfsData = await loadOpfsBackup();
+  // Fallback recovery from scoped OPFS private file if both IndexedDB and localStorage were cleared
+  const opfsData = await loadOpfsBackupByFilename(opfsFilename);
   if (opfsData) {
-    const idbOk = await idbPutNormalized(opfsData);
-    lsPutMain(opfsData);
+    const idbOk = await idbPutNormalizedByName(dbName, opfsData);
+    lsPutMainByKey(mirrorKey, opfsData);
     return {
       data: opfsData,
       engine: idbOk ? 'indexeddb' : 'localstorage',
       recoveredFromMirror: true,
+      migratedFromLegacy: false,
     };
   }
 
-  // First time opening app: seed sample Arabic ledger cleanly once
-  const initial = createSampleDatabase();
-  const idbOk = await idbPutNormalized(initial);
-  lsPutMain(initial);
-  return { data: initial, engine: idbOk ? 'indexeddb' : 'localstorage', recoveredFromMirror: false };
+  // One-time safe migration from legacy unscoped database for eligible owner/primary scope
+  if (options?.migrateLegacy) {
+    const { data: migrated } = await tryMigrateLegacyDatabaseIntoScope(safeScope);
+    if (migrated) {
+      return {
+        data: migrated,
+        engine: 'indexeddb',
+        recoveredFromMirror: false,
+        migratedFromLegacy: true,
+      };
+    }
+  }
+
+  // Initialize brand-new isolated database for this scope
+  const initial = options?.seedSample
+    ? createSampleDatabase(
+        options.initialSettings
+          ? sanitizeSettings({ ...DEFAULT_SETTINGS, ...options.initialSettings })
+          : undefined,
+      )
+    : createEmptyDatabase(options?.initialSettings);
+  const idbOk = await idbPutNormalizedByName(dbName, initial);
+  lsPutMainByKey(mirrorKey, initial);
+  return {
+    data: initial,
+    engine: idbOk ? 'indexeddb' : 'localstorage',
+    recoveredFromMirror: false,
+    migratedFromLegacy: false,
+  };
 }
 
 export async function saveLedgerDatabase(
   data: LedgerDatabase,
+  scopeKey?: string | null,
 ): Promise<{
   savedAt: string;
   primaryEngine: 'indexeddb' | 'localstorage';
   mirrorSynced: boolean;
   mirrorSkippedDueToSize: boolean;
 }> {
+  const safeScope = normalizeStorageScope(scopeKey);
+  const dbName = getScopedDbName(safeScope);
+  const mirrorKey = getScopedMirrorKey(safeScope);
+
   const savedAt = new Date().toISOString();
   const payload: LedgerDatabase = {
     ...data,
@@ -716,10 +937,10 @@ export async function saveLedgerDatabase(
   };
 
   const [idbOk, lsRes] = await Promise.all([
-    idbPutNormalized(payload),
-    Promise.resolve(lsPutMain(payload)),
+    idbPutNormalizedByName(dbName, payload),
+    Promise.resolve(lsPutMainByKey(mirrorKey, payload)),
   ]);
-  broadcastUpdate(savedAt);
+  broadcastUpdate(savedAt, safeScope);
 
   return {
     savedAt,
@@ -729,17 +950,20 @@ export async function saveLedgerDatabase(
   };
 }
 
-export async function loadSnapshots(): Promise<RecoverySnapshot[]> {
-  const idbList = await idbGetSnapshots();
+export async function loadSnapshots(scopeKey?: string | null): Promise<RecoverySnapshot[]> {
+  const safeScope = normalizeStorageScope(scopeKey);
+  const idbList = await idbGetSnapshotsByName(getScopedDbName(safeScope));
   if (idbList.length > 0) return idbList;
-  return lsGetSnapshots();
+  return lsGetSnapshotsByKey(getScopedSnapshotsKey(safeScope));
 }
 
 export async function createSnapshot(
   data: LedgerDatabase,
   reason: string,
+  scopeKey?: string | null,
 ): Promise<RecoverySnapshot[]> {
-  const existing = await loadSnapshots();
+  const safeScope = normalizeStorageScope(scopeKey);
+  const existing = await loadSnapshots(safeScope);
   let debit = 0;
   let credit = 0;
   for (const tx of data.transactions) {
@@ -758,27 +982,38 @@ export async function createSnapshot(
   };
 
   const next = [snap, ...existing].slice(0, MAX_SNAPSHOTS);
-  await idbSaveSnapshots(next);
-  lsPutSnapshots(next);
+  await idbSaveSnapshotsByName(getScopedDbName(safeScope), next);
+  lsPutSnapshotsByKey(getScopedSnapshotsKey(safeScope), next);
   return next;
 }
 
-export async function deleteSnapshot(snapshotId: string): Promise<RecoverySnapshot[]> {
-  const existing = await loadSnapshots();
+export async function deleteSnapshot(
+  snapshotId: string,
+  scopeKey?: string | null,
+): Promise<RecoverySnapshot[]> {
+  const safeScope = normalizeStorageScope(scopeKey);
+  const existing = await loadSnapshots(safeScope);
   const next = existing.filter((s) => s.id !== snapshotId);
-  await idbSaveSnapshots(next);
-  lsPutSnapshots(next);
+  await idbSaveSnapshotsByName(getScopedDbName(safeScope), next);
+  lsPutSnapshotsByKey(getScopedSnapshotsKey(safeScope), next);
   return next;
 }
 
-export async function runStorageDiagnostics(data: LedgerDatabase): Promise<StorageDiagnostics> {
+export async function runStorageDiagnostics(
+  data: LedgerDatabase,
+  scopeKey?: string | null,
+): Promise<StorageDiagnostics> {
+  const safeScope = normalizeStorageScope(scopeKey);
+  const dbName = getScopedDbName(safeScope);
+  const mirrorKey = getScopedMirrorKey(safeScope);
+
   const [{ data: idbData }, snapshots, estimate, persisted] = await Promise.all([
-    idbGetNormalized(),
-    loadSnapshots(),
+    idbGetNormalizedByName(dbName),
+    loadSnapshots(safeScope),
     getBrowserStorageEstimate(),
     getStoragePersistenceStatus(),
   ]);
-  const lsData = lsGetMain();
+  const lsData = lsGetMainByKey(mirrorKey);
 
   const serialized = JSON.stringify(data);
   const bytesUsed = new Blob([serialized]).size;

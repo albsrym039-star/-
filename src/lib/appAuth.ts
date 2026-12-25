@@ -1,3 +1,14 @@
+import {
+  encryptDeveloperAuth,
+  sanitizeEncryptedDeveloperAuth,
+  verifyAndDecryptDeveloperAuth,
+  verifyDeveloperPasswordOnly,
+  type DeveloperSecretPayload,
+  type EncryptedDeveloperAuth,
+} from './devCrypto';
+
+export type { DeveloperSecretPayload, EncryptedDeveloperAuth };
+
 export type AppSessionRole = 'merchant' | 'developer';
 
 export interface MerchantAccount {
@@ -28,6 +39,7 @@ export interface AppAuthState {
   phone: string;
   password: string;
   mastercardNumber: string;
+  devAuth: EncryptedDeveloperAuth | null;
   rememberedPhone: string;
   rememberedPassword: string;
   loggedIn: boolean;
@@ -173,11 +185,22 @@ function sanitizeWhatsAppChannels(raw: unknown): WhatsAppChannel[] {
   return list.length > 0 ? list : createDefaultWhatsAppChannels();
 }
 
+export function hasDeveloperAuth(state: Pick<AppAuthState, 'devAuth' | 'phone' | 'password'>): boolean {
+  return Boolean(state.devAuth || (state.phone && state.password));
+}
+
+export function hasLegacyPlaintextDeveloperAuth(
+  state: Pick<AppAuthState, 'devAuth' | 'phone' | 'password'>,
+): boolean {
+  return Boolean(!state.devAuth && state.phone && state.password);
+}
+
 function createDefaultAuthState(): AppAuthState {
   return {
     phone: '',
     password: '',
     mastercardNumber: '',
+    devAuth: null,
     rememberedPhone: '',
     rememberedPassword: '',
     loggedIn: false,
@@ -196,7 +219,16 @@ function createDefaultAuthState(): AppAuthState {
 
 export function saveAppAuthState(state: AppAuthState): void {
   try {
-    window.localStorage.setItem(APP_AUTH_STORAGE_KEY, JSON.stringify(state));
+    // Hard boundary: once encrypted developer credentials exist, never persist plaintext developer fields.
+    const safeState: AppAuthState = state.devAuth
+      ? {
+          ...state,
+          phone: '',
+          password: '',
+          mastercardNumber: '',
+        }
+      : state;
+    window.localStorage.setItem(APP_AUTH_STORAGE_KEY, JSON.stringify(safeState));
   } catch {
     // Ignore storage quota or restricted context errors.
   }
@@ -217,16 +249,20 @@ export function loadAppAuthState(): AppAuthState {
     const validActiveMerchant = rawActiveMerchantId
       ? merchants.find((m) => m.id === rawActiveMerchantId && m.active) ?? null
       : null;
-    const phone = typeof parsed.phone === 'string' ? parsed.phone : '';
-    const password = typeof parsed.password === 'string' ? parsed.password : '';
-    const hasPrimary = Boolean(phone) && Boolean(password);
+    const devAuth = sanitizeEncryptedDeveloperAuth(parsed.devAuth);
+    const phone = devAuth ? '' : typeof parsed.phone === 'string' ? parsed.phone : '';
+    const password = devAuth ? '' : typeof parsed.password === 'string' ? parsed.password : '';
+    const mastercardNumber = devAuth
+      ? ''
+      : typeof parsed.mastercardNumber === 'string'
+        ? sanitizeMastercardNumber(parsed.mastercardNumber)
+        : '';
+    const hasPrimary = Boolean(devAuth || (phone && password));
     const state: AppAuthState = {
       phone,
       password,
-      mastercardNumber:
-        typeof parsed.mastercardNumber === 'string'
-          ? sanitizeMastercardNumber(parsed.mastercardNumber)
-          : '',
+      mastercardNumber,
+      devAuth,
       rememberedPhone: typeof parsed.rememberedPhone === 'string' ? parsed.rememberedPhone : '',
       rememberedPassword:
         typeof parsed.rememberedPassword === 'string' ? parsed.rememberedPassword : '',
@@ -321,7 +357,7 @@ export function loginWithCredentials(
   }
 
   // First-time registration: only when neither primary credentials nor merchant accounts exist
-  if (!current.phone || !current.password) {
+  if (!hasDeveloperAuth(current)) {
     if (current.merchants.length > 0) {
       return {
         ok: false,
@@ -342,8 +378,6 @@ export function loginWithCredentials(
     };
     const next: AppAuthState = {
       ...current,
-      phone,
-      password,
       rememberedPhone: phone,
       rememberedPassword: password,
       merchants: [createdMerchant],
@@ -357,6 +391,15 @@ export function loginWithCredentials(
     return { ok: true, state: next, isFirstSetup: true };
   }
 
+  // If developer credentials are encrypted, caller should use verifyDeveloperLogin async helper.
+  if (current.devAuth) {
+    return {
+      ok: false,
+      state: current,
+      error: `رقم الهاتف أو كلمة المرور غير صحيحة. يمكنك التحقق عبر زر ${DEVELOPER_BRAND_NAME}.`,
+    };
+  }
+
   const matchesPhone = normalizedInputPhone === normalizePhone(current.phone);
   const matchesPassword = password === current.password;
 
@@ -364,14 +407,14 @@ export function loginWithCredentials(
     return {
       ok: false,
       state: current,
-      error: `رقم الهاتف أو كلمة المرور غير صحيحة. يمكنك التحقق عبر زر ${DEVELOPER_BRAND_NAME} أسفل الشاشة.`,
+      error: `رقم الهاتف أو كلمة المرور غير صحيحة. يمكنك التحقق عبر زر ${DEVELOPER_BRAND_NAME}.`,
     };
   }
 
   const next: AppAuthState = {
     ...current,
     rememberedPhone: phone,
-    rememberedPassword: password,
+    rememberedPassword: '',
     loggedIn: true,
     sessionRole: 'merchant',
     activeMerchantId: null,
@@ -379,6 +422,205 @@ export function loginWithCredentials(
   };
   saveAppAuthState(next);
   return { ok: true, state: next, isFirstSetup: false };
+}
+
+export interface EncryptedDevActionResult extends AuthActionResult {
+  devSession?: DeveloperSecretPayload;
+}
+
+export async function migrateLegacyDeveloperAuth(
+  current: AppAuthState,
+): Promise<AppAuthState | null> {
+  if (current.devAuth || !current.phone || !current.password) {
+    return null;
+  }
+  const encrypted = await encryptDeveloperAuth(
+    {
+      phone: current.phone,
+      mastercardNumber: current.mastercardNumber,
+      lifetimeCode: current.lifetimeCode || generateLifetimeCode(),
+    },
+    current.password,
+  );
+  const shouldClearRemembered =
+    current.rememberedPassword === current.password ||
+    (Boolean(current.rememberedPhone) &&
+      normalizePhone(current.rememberedPhone) === normalizePhone(current.phone));
+  const next: AppAuthState = {
+    ...current,
+    phone: '',
+    password: '',
+    mastercardNumber: '',
+    devAuth: encrypted,
+    rememberedPassword: shouldClearRemembered ? '' : current.rememberedPassword,
+    registeredAt: current.registeredAt ?? new Date().toISOString(),
+  };
+  saveAppAuthState(next);
+  return next;
+}
+
+export async function verifyDeveloperLogin(
+  current: AppAuthState,
+  rawPhone: string,
+  rawPassword: string,
+  role: AppSessionRole,
+  markLoggedIn = true,
+): Promise<EncryptedDevActionResult> {
+  const phone = rawPhone.trim();
+  const password = rawPassword;
+
+  if (!phone) {
+    return { ok: false, state: current, error: 'يرجى إدخال رقم هاتف المطور.' };
+  }
+  if (!password) {
+    return { ok: false, state: current, error: 'يرجى إدخال كلمة مرور المطور.' };
+  }
+
+  const now = new Date().toISOString();
+
+  if (current.devAuth) {
+    const result = await verifyAndDecryptDeveloperAuth(current.devAuth, phone, password);
+    if (!result.ok || !result.payload) {
+      return {
+        ok: false,
+        state: current,
+        error: 'بيانات المطور غير صحيحة. تأكد من رقم الهاتف وكلمة المرور.',
+      };
+    }
+    const next: AppAuthState = {
+      ...current,
+      loggedIn: markLoggedIn ? true : current.loggedIn,
+      sessionRole: markLoggedIn ? role : current.sessionRole,
+      activeMerchantId: markLoggedIn ? null : current.activeMerchantId,
+      rememberedPassword: '',
+      lastLoginAt: markLoggedIn ? now : current.lastLoginAt,
+    };
+    saveAppAuthState(next);
+    return { ok: true, state: next, devSession: result.payload, isFirstSetup: false };
+  }
+
+  // Legacy plaintext path: verify then immediately upgrade to encrypted storage.
+  if (!current.phone || !current.password) {
+    return { ok: false, state: current, error: 'لا توجد بيانات مطور مسجلة بعد.' };
+  }
+  const matchesPhone = normalizePhone(phone) === normalizePhone(current.phone);
+  const matchesPassword = password === current.password;
+  if (!matchesPhone || !matchesPassword) {
+    return {
+      ok: false,
+      state: current,
+      error: 'بيانات المطور غير صحيحة. تأكد من رقم الهاتف وكلمة المرور.',
+    };
+  }
+  const payload: DeveloperSecretPayload = {
+    phone: current.phone,
+    mastercardNumber: current.mastercardNumber,
+    lifetimeCode: current.lifetimeCode || generateLifetimeCode(),
+  };
+  const encrypted = await encryptDeveloperAuth(payload, password);
+  const next: AppAuthState = {
+    ...current,
+    phone: '',
+    password: '',
+    mastercardNumber: '',
+    devAuth: encrypted,
+    rememberedPassword: '',
+    loggedIn: markLoggedIn ? true : current.loggedIn,
+    sessionRole: markLoggedIn ? role : current.sessionRole,
+    activeMerchantId: markLoggedIn ? null : current.activeMerchantId,
+    registeredAt: current.registeredAt ?? now,
+    lastLoginAt: markLoggedIn ? now : current.lastLoginAt,
+  };
+  saveAppAuthState(next);
+  return { ok: true, state: next, devSession: payload, isFirstSetup: false };
+}
+
+export async function unlockDeveloperSessionByPassword(
+  current: AppAuthState,
+  rawPassword: string,
+): Promise<EncryptedDevActionResult> {
+  if (!rawPassword) {
+    return { ok: false, state: current, error: 'يرجى إدخال كلمة مرور المطور لفك التشفير.' };
+  }
+  if (!current.devAuth) {
+    if (current.phone && current.password && rawPassword === current.password) {
+      const migrated = await migrateLegacyDeveloperAuth(current);
+      const nextState = migrated ?? current;
+      return {
+        ok: true,
+        state: nextState,
+        devSession: {
+          phone: current.phone,
+          mastercardNumber: current.mastercardNumber,
+          lifetimeCode: current.lifetimeCode,
+        },
+      };
+    }
+    return { ok: false, state: current, error: 'كلمة مرور المطور غير صحيحة.' };
+  }
+  const res = await verifyDeveloperPasswordOnly(current.devAuth, rawPassword);
+  if (!res.ok || !res.payload) {
+    return { ok: false, state: current, error: 'كلمة مرور المطور غير صحيحة.' };
+  }
+  return { ok: true, state: current, devSession: res.payload };
+}
+
+export async function developerRegisterAndActivateEncrypted(
+  current: AppAuthState,
+  rawPhone: string,
+  rawPassword: string,
+  rawMastercard?: string,
+  lifetimeCodeOverride?: string,
+): Promise<EncryptedDevActionResult> {
+  const phone = rawPhone.trim();
+  const password = rawPassword;
+  const mastercardNumber =
+    rawMastercard !== undefined ? sanitizeMastercardNumber(rawMastercard) : '';
+
+  if (!phone) {
+    return { ok: false, state: current, error: 'يرجى إدخال رقم الهاتف للتسجيل والتفعيل.' };
+  }
+  if (!password || password.trim().length < 4) {
+    return {
+      ok: false,
+      state: current,
+      error: 'يرجى إدخال كلمة مرور لا تقل عن 4 أحرف أو أرقام.',
+    };
+  }
+  if (mastercardNumber.length > 0 && mastercardNumber.length !== 10) {
+    return {
+      ok: false,
+      state: current,
+      error: 'يرجى إدخال رقم الماستر كارد المكون من 10 أرقام بالضبط.',
+    };
+  }
+
+  const now = new Date().toISOString();
+  const isFirstSetup = !hasDeveloperAuth(current);
+  const lifetimeCode =
+    (lifetimeCodeOverride && lifetimeCodeOverride.trim()) ||
+    current.lifetimeCode ||
+    generateLifetimeCode();
+  const payload: DeveloperSecretPayload = {
+    phone,
+    mastercardNumber,
+    lifetimeCode,
+  };
+  const encrypted = await encryptDeveloperAuth(payload, password);
+  const next: AppAuthState = {
+    ...current,
+    phone: '',
+    password: '',
+    mastercardNumber: '',
+    devAuth: encrypted,
+    rememberedPassword: '',
+    lifetimeActivated: true,
+    lifetimeCode,
+    registeredAt: current.registeredAt ?? now,
+    activatedAt: now,
+  };
+  saveAppAuthState(next);
+  return { ok: true, state: next, devSession: payload, isFirstSetup };
 }
 
 export function updateStoredCredentials(
@@ -416,7 +658,7 @@ export function updateStoredCredentials(
 }
 
 export function enterAppWithStoredCredentials(current: AppAuthState): AuthActionResult {
-  if (!current.phone || !current.password) {
+  if (!hasDeveloperAuth(current)) {
     return {
       ok: false,
       state: current,
@@ -723,20 +965,25 @@ export function developerRegisterAndActivate(
 export function buildActivationWhatsAppMessage(
   state: AppAuthState,
   businessName?: string,
+  devSession?: DeveloperSecretPayload | null,
 ): string {
   const appTitle = businessName?.trim() || 'دفتر الديون الذكي';
   const statusLine = state.lifetimeActivated ? 'مفعّلة مدى الحياة ✅' : 'بانتظار التفعيل';
+  const phoneDisplay = devSession?.phone || state.phone || state.devAuth?.phoneMasked || '-';
+  const mastercardDisplay =
+    devSession?.mastercardNumber || state.mastercardNumber || state.devAuth?.mastercardMasked || '';
+  const codeDisplay = devSession?.lifetimeCode || state.lifetimeCode;
   const lines = [
     `🔐 *معلومات تفعيل ${appTitle}*`,
     '━━━━━━━━━━━━━━━━━━━',
-    `📱 رقم الهاتف: ${state.phone || '-'}`,
-    `🔑 كلمة المرور: ${state.password || '-'}`,
+    `📱 رقم الهاتف: ${phoneDisplay}`,
+    '🔑 كلمة المرور: مشفّرة ومحميّة (لا تُخزّن كنص واضح)',
   ];
-  if (state.mastercardNumber) {
-    lines.push(`💳 رقم الماستر كارد: ${state.mastercardNumber}`);
+  if (mastercardDisplay) {
+    lines.push(`💳 رقم الماستر كارد: ${mastercardDisplay}`);
   }
   lines.push(
-    `👑 كود التفعيل (مدى الحياة): ${state.lifetimeCode}`,
+    `👑 كود التفعيل (مدى الحياة): ${codeDisplay}`,
     `📌 الحالة: ${statusLine}`,
     '━━━━━━━━━━━━━━━━━━━',
     'يرجى الاحتفاظ بهذه المعلومات في مكان آمن لتسجيل الدخول في أي وقت.',

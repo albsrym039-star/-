@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Check,
   Copy,
@@ -47,6 +47,15 @@ export function InstallAppModal({
   const [copied, setCopied] = useState(false);
   const [promptState, setPromptState] = useState(() => getInstallPromptState());
   const [installing, setInstalling] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (open) {
@@ -108,7 +117,13 @@ export function InstallAppModal({
     }
     setCopied(true);
     onCopied();
-    window.setTimeout(() => setCopied(false), 2000);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopied(false);
+    }, 2000);
   };
 
   const tabs: { id: InstallPlatform; label: string; icon: typeof Smartphone }[] = [

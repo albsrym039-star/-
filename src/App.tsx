@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   BarChart3,
@@ -21,8 +21,6 @@ import {
 import type {
   ActivePage,
   Contact,
-  ContactCategory,
-  ContactSummary,
   LedgerDatabase,
   LedgerSettings,
   LedgerTransaction,
@@ -45,6 +43,7 @@ import {
   LEGACY_DEFAULT_REMINDER_TEMPLATE,
 } from './lib/sampleData';
 import {
+  createEmptyDatabase,
   createSnapshot,
   deleteSnapshot,
   loadLedgerDatabase,
@@ -62,23 +61,41 @@ import {
   installGlobalErrorHandlers,
   loadHandledErrors,
   loadLastHealthReport,
+  recordHandledError,
   type HandledErrorEvent,
   type SystemHealthReport,
 } from './lib/systemHealth';
 import {
-  generateClientsPdfZip,
   loadClientsZipMeta,
   triggerZipDownload,
   type ClientsZipMeta,
-} from './lib/clientsZipBackup';
+} from './lib/clientsZipMeta';
 import { DashboardView } from './components/DashboardView';
 import { BrandLogo } from './components/BrandLogo';
-import { ContactsView, type BalanceFilter } from './components/ContactsView';
-import { ContactDetailView } from './components/ContactDetailView';
-import { TransactionsView } from './components/TransactionsView';
-import { ReportsView } from './components/ReportsView';
-import { SettingsBackupView } from './components/SettingsBackupView';
-import { ContactModal } from './components/ContactModal';
+import type { BalanceFilter } from './components/ContactsView';
+
+const ContactsView = lazy(() =>
+  import('./components/ContactsView').then((m) => ({ default: m.ContactsView })),
+);
+const ContactDetailView = lazy(() =>
+  import('./components/ContactDetailView').then((m) => ({ default: m.ContactDetailView })),
+);
+const TransactionsView = lazy(() =>
+  import('./components/TransactionsView').then((m) => ({ default: m.TransactionsView })),
+);
+const ReportsView = lazy(() =>
+  import('./components/ReportsView').then((m) => ({ default: m.ReportsView })),
+);
+const SettingsBackupView = lazy(() =>
+  import('./components/SettingsBackupView').then((m) => ({ default: m.SettingsBackupView })),
+);
+import { ContactModal, type ContactModalSubmitData } from './components/ContactModal';
+import {
+  clearContactPickerDraft,
+  consumeContactPickerDraft,
+  saveContactPickerDraft,
+  type ContactFormDraftFields,
+} from './lib/contactPickerDraft';
 import {
   TransactionModal,
   type InstallmentPlanInput,
@@ -88,9 +105,20 @@ import { ReminderModal, type ReminderModalState } from './components/ReminderMod
 import { ConfirmModal } from './components/ConfirmModal';
 import { ToastContainer, type ToastMessage, type ToastType } from './components/Toast';
 import { LoginView } from './components/LoginView';
-import { SecurityView } from './components/SecurityView';
+const SecurityView = lazy(() =>
+  import('./components/SecurityView').then((m) => ({ default: m.SecurityView })),
+);
 import { SecurityPromptModal } from './components/SecurityPromptModal';
-import { loadAppAuthState, logoutApp, type AppAuthState } from './lib/appAuth';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { PWAStatusBanner } from './components/PWAStatusBanner';
+import {
+  hasLegacyPlaintextDeveloperAuth,
+  loadAppAuthState,
+  logoutApp,
+  migrateLegacyDeveloperAuth,
+  type AppAuthState,
+  type DeveloperSecretPayload,
+} from './lib/appAuth';
 import {
   isActionProtected,
   loadSecurityConfig,
@@ -116,6 +144,7 @@ import {
   DriveAuthError,
   findLatestClientsZipOnDrive,
   findLatestDriveBackup,
+  getDriveBackupFileName,
   uploadBackupToDrive,
   uploadClientsZipToDrive,
   type CloudSyncStatus,
@@ -123,32 +152,100 @@ import {
 } from './lib/googleDriveSync';
 
 const AUTO_SYNC_PREF_KEY = 'smart_debt_drive_autosync_v1';
+const LOGIN_THEME_PREF_KEY = 'smart_debt_login_theme_v1';
+
+type IdleWindow = Window & {
+  requestIdleCallback?: (callback: () => void, options?: { timeout: number }) => number;
+  cancelIdleCallback?: (handle: number) => void;
+};
+
+function ViewLoadingFallback() {
+  return (
+    <div className="min-h-[42vh] w-full flex flex-col items-center justify-center gap-3 py-12 text-slate-500 dark:text-[#96a7b9]">
+      <Loader2 className="w-6 h-6 animate-spin text-gold-600 dark:text-gold-400" />
+      <p className="text-xs font-medium">جاري فتح الصفحة...</p>
+    </div>
+  );
+}
+
+function getScopedAutoSyncPrefKey(scopeKey: string): string {
+  return `${AUTO_SYNC_PREF_KEY}__${scopeKey}`;
+}
+
+function readAutoSyncPref(scopeKey: string): boolean {
+  try {
+    const saved = window.localStorage.getItem(getScopedAutoSyncPrefKey(scopeKey));
+    if (saved !== null) return saved === '1';
+    if (scopeKey === 'developer' || scopeKey === 'primary') {
+      const legacy = window.localStorage.getItem(AUTO_SYNC_PREF_KEY);
+      return legacy === null ? true : legacy === '1';
+    }
+    return true;
+  } catch {
+    return true;
+  }
+}
 
 export default function App() {
+  const [authState, setAuthState] = useState<AppAuthState>(() => loadAppAuthState());
+  const [devSession, setDevSession] = useState<DeveloperSecretPayload | null>(null);
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [firebaseAuthReady, setFirebaseAuthReady] = useState(false);
+
+  // Automatically encrypt legacy plaintext developer credentials on startup.
+  useEffect(() => {
+    if (!hasLegacyPlaintextDeveloperAuth(authState)) return;
+    let cancelled = false;
+    void migrateLegacyDeveloperAuth(authState).then((migrated) => {
+      if (!cancelled && migrated) {
+        setAuthState(migrated);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [authState]);
+
+  const activeScopeKey = useMemo(() => {
+    if (authState.sessionRole === 'developer') return 'developer';
+    return authState.activeMerchantId ?? 'primary';
+  }, [authState.sessionRole, authState.activeMerchantId]);
+
+  const activeMerchant = useMemo(() => {
+    if (!authState.loggedIn || authState.sessionRole !== 'merchant' || !authState.activeMerchantId) {
+      return null;
+    }
+    return authState.merchants.find((m) => m.id === authState.activeMerchantId) ?? null;
+  }, [authState]);
+
+  const isAuthenticated = authState.loggedIn || Boolean(firebaseUser);
+
+  const [loginTheme, setLoginTheme] = useState<'dark' | 'light'>(() => {
+    try {
+      return window.localStorage.getItem(LOGIN_THEME_PREF_KEY) === 'light' ? 'light' : 'dark';
+    } catch {
+      return 'dark';
+    }
+  });
+
   const [database, setDatabase] = useState<LedgerDatabase | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loadedScopeKey, setLoadedScopeKey] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
   const [snapshots, setSnapshots] = useState<RecoverySnapshot[]>([]);
   const [diagnostics, setDiagnostics] = useState<StorageDiagnostics | null>(null);
   const [healthReport, setHealthReport] = useState<SystemHealthReport | null>(() =>
-    loadLastHealthReport(),
+    loadLastHealthReport(activeScopeKey),
   );
   const [handledErrors, setHandledErrors] = useState<HandledErrorEvent[]>(() =>
     loadHandledErrors(),
   );
   const [clientsZipMeta, setClientsZipMeta] = useState<ClientsZipMeta | null>(() =>
-    loadClientsZipMeta(),
+    loadClientsZipMeta(activeScopeKey),
   );
   const [isExportingClientsZip, setIsExportingClientsZip] = useState(false);
-  const [authState, setAuthState] = useState<AppAuthState>(() => loadAppAuthState());
-  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
-  const [firebaseAuthReady, setFirebaseAuthReady] = useState(false);
 
-  const initialScopeKey =
-    authState.sessionRole === 'developer'
-      ? 'developer'
-      : authState.activeMerchantId ?? 'primary';
   const [securityConfig, setSecurityConfig] = useState<SecurityConfig>(() =>
-    loadSecurityConfig(initialScopeKey),
+    loadSecurityConfig(activeScopeKey),
   );
   const [appUnlocked, setAppUnlocked] = useState(false);
   const [pendingVerification, setPendingVerification] = useState<{
@@ -157,7 +254,17 @@ export default function App() {
     onVerified: () => void;
   } | null>(null);
 
-  const [activePage, setActivePage] = useState<ActivePage>('dashboard');
+  const [activePage, setActivePage] = useState<ActivePage>(() => {
+    try {
+      const page = new URLSearchParams(window.location.search).get('page');
+      if (page === 'contacts' || page === 'transactions' || page === 'reports' || page === 'security') {
+        return page;
+      }
+    } catch {
+      // ignore invalid URL context
+    }
+    return 'dashboard';
+  });
   const [selectedContactId, setSelectedContactId] = useState<string | null>(null);
   const [contactsInitialFilter, setContactsInitialFilter] = useState<BalanceFilter>('all');
   const [contactsViewKey, setContactsViewKey] = useState(0);
@@ -166,6 +273,7 @@ export default function App() {
   // Modals
   const [contactModalOpen, setContactModalOpen] = useState(false);
   const [editingContact, setEditingContact] = useState<Contact | null>(null);
+  const [contactModalDraft, setContactModalDraft] = useState<ContactFormDraftFields | null>(null);
 
   const [txModalState, setTxModalState] = useState<{
     open: boolean;
@@ -198,29 +306,35 @@ export default function App() {
   const [awaitingInitialChoice, setAwaitingInitialChoice] = useState(false);
   const [cloudLastSyncedAt, setCloudLastSyncedAt] = useState<string | null>(null);
   const [lastUploadedFingerprint, setLastUploadedFingerprint] = useState<string | null>(null);
-  const [autoSyncEnabled, setAutoSyncEnabled] = useState<boolean>(() => {
-    try {
-      const saved = window.localStorage.getItem(AUTO_SYNC_PREF_KEY);
-      return saved === null ? true : saved === '1';
-    } catch {
-      return true;
-    }
-  });
+  const [autoSyncEnabled, setAutoSyncEnabled] = useState<boolean>(() =>
+    readAutoSyncPref(activeScopeKey),
+  );
   const [nextSyncSeconds, setNextSyncSeconds] = useState(AUTO_SYNC_INTERVAL_SECONDS);
   const [cloudError, setCloudError] = useState<string | null>(null);
   const [isSigningInCloud, setIsSigningInCloud] = useState(false);
   const [isRestoringCloud, setIsRestoringCloud] = useState(false);
 
   const databaseRef = useRef<LedgerDatabase | null>(null);
+  const activeScopeRef = useRef(activeScopeKey);
+  const activePageRef = useRef<ActivePage>(activePage);
+  const prevScopeRef = useRef<string | null>(null);
   const cloudTokenRef = useRef<string | null>(null);
   const cloudFileIdRef = useRef<string | null>(null);
   const isSyncingRef = useRef(false);
   const lastUploadedFingerprintRef = useRef<string | null>(null);
   const countdownRef = useRef(AUTO_SYNC_INTERVAL_SECONDS);
+  const nextSyncAtRef = useRef(Date.now() + AUTO_SYNC_INTERVAL_SECONDS * 1000);
   const zipRefreshTimerRef = useRef<number | null>(null);
+  const zipIdleHandleRef = useRef<number | null>(null);
   const isGeneratingZipBgRef = useRef(false);
   const cloudZipFileIdRef = useRef<string | null>(null);
   const isUploadingZipRef = useRef(false);
+  const toastTimersRef = useRef<Set<number>>(new Set());
+  const lastFlushAtRef = useRef(0);
+  const forceConsentOnReconnectRef = useRef(false);
+
+  activeScopeRef.current = activeScopeKey;
+  activePageRef.current = activePage;
 
   useEffect(() => {
     databaseRef.current = database;
@@ -238,133 +352,315 @@ export default function App() {
     lastUploadedFingerprintRef.current = lastUploadedFingerprint;
   }, [lastUploadedFingerprint]);
 
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      for (const timerId of timers) {
+        window.clearTimeout(timerId);
+      }
+      timers.clear();
+    };
+  }, []);
+
   const pushToast = useCallback((type: ToastType, text: string) => {
     const id = generateId('toast');
     setToasts((prev) => [...prev.slice(-3), { id, type, text }]);
-    window.setTimeout(() => {
+    const timerId = window.setTimeout(() => {
+      toastTimersRef.current.delete(timerId);
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 3600);
+    toastTimersRef.current.add(timerId);
   }, []);
 
-  const refreshDiagnostics = useCallback(async (db: LedgerDatabase) => {
-    const diag = await runStorageDiagnostics(db);
-    setDiagnostics(diag);
+  const refreshDiagnostics = useCallback(async (db: LedgerDatabase, scope?: string) => {
+    const targetScope = scope ?? activeScopeRef.current;
+    const diag = await runStorageDiagnostics(db, targetScope);
+    if (activeScopeRef.current === targetScope) {
+      setDiagnostics(diag);
+    }
   }, []);
 
-  // Initial load from dual-mirror IndexedDB + localStorage
+  const resetCloudSessionInMemory = useCallback((clearToken = false) => {
+    if (clearToken) {
+      clearDriveAccessToken();
+      setCloudToken(null);
+      cloudTokenRef.current = null;
+      setCloudStatus('disconnected');
+    }
+    setCloudRemoteMeta(null);
+    cloudFileIdRef.current = null;
+    cloudZipFileIdRef.current = null;
+    setAwaitingInitialChoice(false);
+    setCloudLastSyncedAt(null);
+    setLastUploadedFingerprint(null);
+    lastUploadedFingerprintRef.current = null;
+    setCloudError(null);
+    forceConsentOnReconnectRef.current = false;
+  }, []);
+
+  const resetWorkspaceUiState = useCallback(() => {
+    if (zipRefreshTimerRef.current !== null) {
+      window.clearTimeout(zipRefreshTimerRef.current);
+      zipRefreshTimerRef.current = null;
+    }
+    const idleWin = window as IdleWindow;
+    if (zipIdleHandleRef.current !== null && idleWin.cancelIdleCallback) {
+      idleWin.cancelIdleCallback(zipIdleHandleRef.current);
+      zipIdleHandleRef.current = null;
+    }
+    setActivePage('dashboard');
+    setSelectedContactId(null);
+    setContactsInitialFilter('all');
+    setMobileMenuOpen(false);
+    setContactModalOpen(false);
+    setEditingContact(null);
+    setContactModalDraft(null);
+    setTxModalState({ open: false });
+    setReminderState(null);
+    setConfirmState(null);
+    setAppUnlocked(false);
+    setPendingVerification(null);
+  }, []);
+
+  // Load isolated merchant database whenever an authenticated session starts or switches scope
   useEffect(() => {
-    let active = true;
-    (async () => {
-      const [{ data, recoveredFromMirror }, loadedSnaps] = await Promise.all([
-        loadLedgerDatabase(),
-        loadSnapshots(),
-      ]);
-      if (!active) return;
-      let nextData = data;
-      try {
-        const appliedKey = 'smart_debt_brand_theme_v1';
-        if (!window.localStorage.getItem(appliedKey)) {
-          window.localStorage.setItem(appliedKey, '1');
-          if (data.settings.theme !== 'dark') {
-            nextData = { ...nextData, settings: { ...nextData.settings, theme: 'dark' } };
-            void saveLedgerDatabase(nextData);
-          }
-        }
-        const currMigrationKey = 'smart_debt_currency_iqd_v1';
-        if (!window.localStorage.getItem(currMigrationKey)) {
-          window.localStorage.setItem(currMigrationKey, '1');
-          if (nextData.settings.currencyCode === 'SAR') {
-            nextData = {
-              ...nextData,
-              settings: { ...nextData.settings, currencyCode: 'IQD', currencySymbol: 'د.ع' },
-            };
-            void saveLedgerDatabase(nextData);
-          }
-        }
-        const templateMigrationKey = 'smart_debt_reminder_template_v2';
-        if (!window.localStorage.getItem(templateMigrationKey)) {
-          window.localStorage.setItem(templateMigrationKey, '1');
-          const currentTpl = (nextData.settings.reminderTemplate ?? '').trim();
-          if (!currentTpl || currentTpl === LEGACY_DEFAULT_REMINDER_TEMPLATE.trim()) {
-            nextData = {
-              ...nextData,
-              settings: {
-                ...nextData.settings,
-                reminderTemplate: DEFAULT_REMINDER_TEMPLATE,
-              },
-            };
-            void saveLedgerDatabase(nextData);
-          }
-        }
-        const unifyTemplatesKey = 'smart_debt_unified_templates_v1';
-        if (!window.localStorage.getItem(unifyTemplatesKey)) {
-          window.localStorage.setItem(unifyTemplatesKey, '1');
-          nextData = {
-            ...nextData,
-            settings: {
-              ...nextData.settings,
-              smsReminderTemplate: nextData.settings.reminderTemplate,
-              smsDueReminderTemplate: nextData.settings.dueReminderTemplate,
-              smsPaymentReceivedTemplate: nextData.settings.paymentReceivedTemplate,
-              smsPaymentSentTemplate: nextData.settings.paymentSentTemplate,
-              smsNewDebtOnYouTemplate: nextData.settings.newDebtOnYouTemplate,
-            },
-          };
-          void saveLedgerDatabase(nextData);
-        }
-        const newDebtTemplateKey = 'smart_debt_new_debt_for_you_tpl_v3';
-        if (!window.localStorage.getItem(newDebtTemplateKey)) {
-          window.localStorage.setItem(newDebtTemplateKey, '1');
-          nextData = {
-            ...nextData,
-            settings: {
-              ...nextData.settings,
-              reminderTemplate: DEFAULT_REMINDER_TEMPLATE,
-              smsReminderTemplate: DEFAULT_REMINDER_TEMPLATE,
-            },
-          };
-          void saveLedgerDatabase(nextData);
-        }
-      } catch {
-        // ignore storage flag error
+    if (!firebaseAuthReady) return;
+    if (!isAuthenticated) {
+      if (prevScopeRef.current !== null) {
+        prevScopeRef.current = null;
+        resetWorkspaceUiState();
+        resetCloudSessionInMemory(true);
       }
-      // Automatic startup integrity check & self-healing
-      const { repaired, changed, report } = autoRepairDatabase(nextData);
-      let finalSnaps = loadedSnaps;
-      if (changed) {
-        finalSnaps = await createSnapshot(nextData, 'قبل الإصلاح التلقائي لسلامة البيانات');
-        nextData = repaired;
-        await saveLedgerDatabase(nextData);
-      }
-
-      setDatabase(nextData);
-      setSnapshots(finalSnaps);
-      setHealthReport(report);
-      setHandledErrors(loadHandledErrors());
+      setDatabase(null);
+      databaseRef.current = null;
+      setLoadedScopeKey(null);
+      setSnapshots([]);
+      setDiagnostics(null);
       setLoading(false);
-      await refreshDiagnostics(nextData);
-      if (recoveredFromMirror) {
-        pushToast('info', 'تمت استعادة أحدث نسخة متزامنة من التخزين الاحتياطي تلقائياً.');
-      }
-      if (changed) {
-        pushToast('info', report.summary);
+      return;
+    }
+
+    const scope = activeScopeKey;
+    if (prevScopeRef.current !== null && prevScopeRef.current !== scope) {
+      resetWorkspaceUiState();
+      resetCloudSessionInMemory(true);
+    }
+    prevScopeRef.current = scope;
+
+    let active = true;
+    setLoading(true);
+    setLoadedScopeKey(null);
+    setDatabase(null);
+    databaseRef.current = null;
+    setSnapshots([]);
+    setDiagnostics(null);
+    setHealthReport(loadLastHealthReport(scope));
+    setClientsZipMeta(loadClientsZipMeta(scope));
+    setAutoSyncEnabled(readAutoSyncPref(scope));
+
+    const oldestMerchantId =
+      authState.merchants.length > 0
+        ? authState.merchants[authState.merchants.length - 1].id
+        : null;
+    const shouldMigrateLegacy =
+      scope === 'developer' ||
+      scope === 'primary' ||
+      (oldestMerchantId !== null && scope === oldestMerchantId);
+    const shouldSeedSample = scope === 'developer' || scope === 'primary';
+    const merchantMeta =
+      authState.sessionRole === 'merchant' && authState.activeMerchantId
+        ? authState.merchants.find((m) => m.id === authState.activeMerchantId) ?? null
+        : null;
+    (async () => {
+      try {
+        const [{ data, recoveredFromMirror, migratedFromLegacy }, loadedSnaps] = await Promise.all([
+          loadLedgerDatabase(scope, {
+            migrateLegacy: shouldMigrateLegacy,
+            seedSample: shouldSeedSample,
+            initialSettings: merchantMeta
+              ? {
+                  ownerName: merchantMeta.name || '',
+                  mastercardNumber: merchantMeta.mastercardNumber || '',
+                }
+              : undefined,
+          }),
+          loadSnapshots(scope),
+        ]);
+        if (!active || activeScopeRef.current !== scope) return;
+        let nextData = data;
+        if (migratedFromLegacy || scope === 'developer' || scope === 'primary') {
+          try {
+            const appliedKey = `smart_debt_brand_theme_v1__${scope}`;
+            if (!window.localStorage.getItem(appliedKey)) {
+              window.localStorage.setItem(appliedKey, '1');
+              if (nextData.settings.theme !== 'dark') {
+                nextData = { ...nextData, settings: { ...nextData.settings, theme: 'dark' } };
+                void saveLedgerDatabase(nextData, scope);
+              }
+            }
+            const currMigrationKey = `smart_debt_currency_iqd_v1__${scope}`;
+            if (!window.localStorage.getItem(currMigrationKey)) {
+              window.localStorage.setItem(currMigrationKey, '1');
+              if (nextData.settings.currencyCode === 'SAR') {
+                nextData = {
+                  ...nextData,
+                  settings: { ...nextData.settings, currencyCode: 'IQD', currencySymbol: 'د.ع' },
+                };
+                void saveLedgerDatabase(nextData, scope);
+              }
+            }
+            const templateMigrationKey = `smart_debt_reminder_template_v2__${scope}`;
+            if (!window.localStorage.getItem(templateMigrationKey)) {
+              window.localStorage.setItem(templateMigrationKey, '1');
+              const currentTpl = (nextData.settings.reminderTemplate ?? '').trim();
+              if (!currentTpl || currentTpl === LEGACY_DEFAULT_REMINDER_TEMPLATE.trim()) {
+                nextData = {
+                  ...nextData,
+                  settings: {
+                    ...nextData.settings,
+                    reminderTemplate: DEFAULT_REMINDER_TEMPLATE,
+                  },
+                };
+                void saveLedgerDatabase(nextData, scope);
+              }
+            }
+            const unifyTemplatesKey = `smart_debt_unified_templates_v1__${scope}`;
+            if (!window.localStorage.getItem(unifyTemplatesKey)) {
+              window.localStorage.setItem(unifyTemplatesKey, '1');
+              nextData = {
+                ...nextData,
+                settings: {
+                  ...nextData.settings,
+                  smsReminderTemplate: nextData.settings.reminderTemplate,
+                  smsDueReminderTemplate: nextData.settings.dueReminderTemplate,
+                  smsPaymentReceivedTemplate: nextData.settings.paymentReceivedTemplate,
+                  smsPaymentSentTemplate: nextData.settings.paymentSentTemplate,
+                  smsNewDebtOnYouTemplate: nextData.settings.newDebtOnYouTemplate,
+                },
+              };
+              void saveLedgerDatabase(nextData, scope);
+            }
+            const newDebtTemplateKey = `smart_debt_new_debt_for_you_tpl_v3__${scope}`;
+            if (!window.localStorage.getItem(newDebtTemplateKey)) {
+              window.localStorage.setItem(newDebtTemplateKey, '1');
+              nextData = {
+                ...nextData,
+                settings: {
+                  ...nextData.settings,
+                  reminderTemplate: DEFAULT_REMINDER_TEMPLATE,
+                  smsReminderTemplate: DEFAULT_REMINDER_TEMPLATE,
+                },
+              };
+              void saveLedgerDatabase(nextData, scope);
+            }
+          } catch {
+            // ignore storage flag error
+          }
+        }
+        // Automatic startup integrity check & self-healing scoped to this merchant
+        const { repaired, changed, report } = autoRepairDatabase(nextData, scope);
+        let finalSnaps = loadedSnaps;
+        if (changed) {
+          finalSnaps = await createSnapshot(
+            nextData,
+            'قبل الإصلاح التلقائي لسلامة البيانات',
+            scope,
+          );
+          nextData = repaired;
+          await saveLedgerDatabase(nextData, scope);
+        }
+
+        if (!active || activeScopeRef.current !== scope) return;
+        const resumeDraft = consumeContactPickerDraft();
+        if (resumeDraft) {
+          setActivePage(resumeDraft.activePage);
+          setSelectedContactId(resumeDraft.selectedContactId);
+          if (resumeDraft.editingContactId) {
+            const matched = nextData.contacts.find((c) => c.id === resumeDraft.editingContactId) ?? null;
+            setEditingContact(matched);
+          } else {
+            setEditingContact(null);
+          }
+          setContactModalDraft({
+            name: resumeDraft.name,
+            phone: resumeDraft.phone,
+            amount: resumeDraft.amount,
+            direction: resumeDraft.direction,
+            details: resumeDraft.details,
+          });
+          setContactModalOpen(true);
+          if (resumeDraft.wasUnlocked) {
+            setAppUnlocked(true);
+          }
+        }
+        setDatabase(nextData);
+        databaseRef.current = nextData;
+        setLoadedScopeKey(scope);
+        setSnapshots(finalSnaps);
+        setHealthReport(report);
+        setHandledErrors(loadHandledErrors());
+        setLoginTheme(nextData.settings.theme);
+        setLoading(false);
+        if (activePageRef.current === 'settings') {
+          void refreshDiagnostics(nextData, scope);
+        }
+        if (migratedFromLegacy) {
+          pushToast('info', 'تم نقل بياناتك السابقة بأمان إلى قاعدة بياناتك المعزولة.');
+        } else if (recoveredFromMirror) {
+          pushToast('info', 'تمت استعادة أحدث نسخة متزامنة من التخزين الاحتياطي تلقائياً.');
+        }
+        if (changed) {
+          pushToast('info', report.summary);
+        }
+      } catch (err) {
+        recordHandledError('storage', err);
+        if (!active || activeScopeRef.current !== scope) return;
+        const fallbackDb = shouldSeedSample
+          ? createSampleDatabase()
+          : createEmptyDatabase(
+              merchantMeta
+                ? {
+                    ownerName: merchantMeta.name || '',
+                    mastercardNumber: merchantMeta.mastercardNumber || '',
+                  }
+                : undefined,
+            );
+        setDatabase(fallbackDb);
+        databaseRef.current = fallbackDb;
+        setLoadedScopeKey(scope);
+        setHandledErrors(loadHandledErrors());
+        setLoading(false);
+        pushToast('error', 'تعذر قراءة التخزين المحلي بالكامل، وتم التشغيل بوضع الأمان المؤقت.');
       }
     })();
 
     const unsubscribe = subscribeToCrossTabUpdates(() => {
-      void loadLedgerDatabase().then(({ data }) => {
-        if (active) {
+      void loadLedgerDatabase(scope, { migrateLegacy: false, seedSample: false }).then(({ data }) => {
+        if (active && activeScopeRef.current === scope) {
           setDatabase(data);
-          void refreshDiagnostics(data);
+          databaseRef.current = data;
+          if (activePageRef.current === 'settings') {
+            void refreshDiagnostics(data, scope);
+          }
         }
       });
-    });
+    }, scope);
 
     return () => {
       active = false;
       unsubscribe();
     };
-  }, [pushToast, refreshDiagnostics]);
+    // authState.merchants / sessionRole / activeMerchantId are read safely when scope changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    activeScopeKey,
+    firebaseAuthReady,
+    isAuthenticated,
+    pushToast,
+    refreshDiagnostics,
+    resetCloudSessionInMemory,
+    resetWorkspaceUiState,
+  ]);
 
   // Automatic global error handler (runtime errors & unhandled promise rejections)
   useEffect(() => {
@@ -376,55 +672,89 @@ export default function App() {
   }, [pushToast]);
 
   // Sync theme class on <html>
-  const currentTheme = database?.settings.theme ?? 'dark';
+  const currentTheme = isAuthenticated ? (database?.settings.theme ?? loginTheme) : loginTheme;
   useEffect(() => {
     document.documentElement.classList.toggle('dark', currentTheme === 'dark');
   }, [currentTheme]);
 
-  const uploadZipToDriveQuietly = useCallback(async (zipBlob: Blob): Promise<boolean> => {
-    const token = cloudTokenRef.current;
-    if (!token || !navigator.onLine || isUploadingZipRef.current) return false;
-    isUploadingZipRef.current = true;
-    try {
-      const meta = await uploadClientsZipToDrive(token, zipBlob, cloudZipFileIdRef.current);
-      cloudZipFileIdRef.current = meta.id;
-      return true;
-    } catch (err) {
-      if (err instanceof DriveAuthError) {
-        clearDriveAccessToken();
-        setCloudToken(null);
-        setCloudStatus('needs_reauth');
-        setCloudError(err.message);
+  const uploadZipToDriveQuietly = useCallback(
+    async (zipBlob: Blob, scope?: string): Promise<boolean> => {
+      const targetScope = scope ?? activeScopeRef.current;
+      const token = cloudTokenRef.current;
+      if (!token || !navigator.onLine || isUploadingZipRef.current) return false;
+      isUploadingZipRef.current = true;
+      try {
+        const meta = await uploadClientsZipToDrive(
+          token,
+          zipBlob,
+          cloudZipFileIdRef.current,
+          targetScope,
+        );
+        if (cloudTokenRef.current !== token || activeScopeRef.current !== targetScope) {
+          return false;
+        }
+        cloudZipFileIdRef.current = meta.id;
+        return true;
+      } catch (err) {
+        if (cloudTokenRef.current !== token || activeScopeRef.current !== targetScope) {
+          return false;
+        }
+        if (err instanceof DriveAuthError) {
+          forceConsentOnReconnectRef.current = err.needsConsent;
+          clearDriveAccessToken();
+          setCloudToken(null);
+          cloudTokenRef.current = null;
+          setCloudStatus('needs_reauth');
+          setCloudError(err.message);
+        }
+        return false;
+      } finally {
+        isUploadingZipRef.current = false;
       }
-      return false;
-    } finally {
-      isUploadingZipRef.current = false;
-    }
-  }, []);
+    },
+    [],
+  );
 
   const scheduleClientsZipRefresh = useCallback(
-    (db: LedgerDatabase) => {
+    (db: LedgerDatabase, scope?: string) => {
+      const targetScope = scope ?? activeScopeRef.current;
+      const idleWin = window as IdleWindow;
       if (zipRefreshTimerRef.current !== null) {
         window.clearTimeout(zipRefreshTimerRef.current);
       }
+      if (zipIdleHandleRef.current !== null && idleWin.cancelIdleCallback) {
+        idleWin.cancelIdleCallback(zipIdleHandleRef.current);
+        zipIdleHandleRef.current = null;
+      }
       zipRefreshTimerRef.current = window.setTimeout(() => {
         zipRefreshTimerRef.current = null;
-        if (isGeneratingZipBgRef.current) return;
-        isGeneratingZipBgRef.current = true;
-        void generateClientsPdfZip(db)
-          .then(async ({ blob, meta }) => {
-            setClientsZipMeta(meta);
-            if (cloudTokenRef.current && navigator.onLine && !awaitingInitialChoice) {
-              await uploadZipToDriveQuietly(blob);
-            }
-          })
-          .catch(() => {
-            // keep quiet on automatic background refresh
-          })
-          .finally(() => {
-            isGeneratingZipBgRef.current = false;
-          });
-      }, 1500);
+        if (isGeneratingZipBgRef.current || activeScopeRef.current !== targetScope) return;
+        const runTask = () => {
+          zipIdleHandleRef.current = null;
+          if (isGeneratingZipBgRef.current || activeScopeRef.current !== targetScope) return;
+          isGeneratingZipBgRef.current = true;
+          void import('./lib/clientsZipBackup')
+            .then(({ generateClientsPdfZip }) => generateClientsPdfZip(db, targetScope))
+            .then(async ({ blob, meta }) => {
+              if (activeScopeRef.current !== targetScope) return;
+              setClientsZipMeta(meta);
+              if (cloudTokenRef.current && navigator.onLine && !awaitingInitialChoice) {
+                await uploadZipToDriveQuietly(blob, targetScope);
+              }
+            })
+            .catch(() => {
+              // keep quiet on automatic background refresh
+            })
+            .finally(() => {
+              isGeneratingZipBgRef.current = false;
+            });
+        };
+        if (idleWin.requestIdleCallback) {
+          zipIdleHandleRef.current = idleWin.requestIdleCallback(runTask, { timeout: 3000 });
+        } else {
+          runTask();
+        }
+      }, 8000);
     },
     [awaitingInitialChoice, uploadZipToDriveQuietly],
   );
@@ -434,22 +764,40 @@ export default function App() {
       if (zipRefreshTimerRef.current !== null) {
         window.clearTimeout(zipRefreshTimerRef.current);
       }
+      const idleWin = window as IdleWindow;
+      if (zipIdleHandleRef.current !== null && idleWin.cancelIdleCallback) {
+        idleWin.cancelIdleCallback(zipIdleHandleRef.current);
+      }
     };
   }, []);
 
+  useEffect(() => {
+    if (activePage === 'settings' && loadedScopeKey === activeScopeKey && databaseRef.current) {
+      void refreshDiagnostics(databaseRef.current, activeScopeKey);
+    }
+  }, [activePage, activeScopeKey, loadedScopeKey, refreshDiagnostics]);
+
   const handleExportClientsZip = useCallback(() => {
     if (!database || isExportingClientsZip) return;
+    const scope = activeScopeRef.current;
+    const idleWin = window as IdleWindow;
     if (zipRefreshTimerRef.current !== null) {
       window.clearTimeout(zipRefreshTimerRef.current);
       zipRefreshTimerRef.current = null;
     }
+    if (zipIdleHandleRef.current !== null && idleWin.cancelIdleCallback) {
+      idleWin.cancelIdleCallback(zipIdleHandleRef.current);
+      zipIdleHandleRef.current = null;
+    }
     setIsExportingClientsZip(true);
     void (async () => {
       try {
-        const { blob, filename, meta } = await generateClientsPdfZip(database);
+        const { generateClientsPdfZip } = await import('./lib/clientsZipBackup');
+        const { blob, filename, meta } = await generateClientsPdfZip(database, scope);
+        if (activeScopeRef.current !== scope) return;
         setClientsZipMeta(meta);
         triggerZipDownload(blob, filename);
-        const uploadedToDrive = await uploadZipToDriveQuietly(blob);
+        const uploadedToDrive = await uploadZipToDriveQuietly(blob, scope);
         pushToast(
           'success',
           uploadedToDrive
@@ -469,15 +817,28 @@ export default function App() {
   }, [database, isExportingClientsZip, pushToast, uploadZipToDriveQuietly]);
 
   const persistDatabase = useCallback(
-    async (next: LedgerDatabase) => {
+    async (next: LedgerDatabase, explicitScope?: string) => {
+      const targetScope = explicitScope ?? activeScopeRef.current;
+      if (activeScopeRef.current !== targetScope) return;
       setDatabase(next);
-      const result = await saveLedgerDatabase(next);
-      const updated = { ...next, lastSavedAt: result.savedAt };
-      setDatabase(updated);
-      await refreshDiagnostics(updated);
-      scheduleClientsZipRefresh(updated);
+      databaseRef.current = next;
+      try {
+        const result = await saveLedgerDatabase(next, targetScope);
+        if (activeScopeRef.current !== targetScope) return;
+        const updated = { ...next, lastSavedAt: result.savedAt };
+        setDatabase(updated);
+        databaseRef.current = updated;
+        if (activePageRef.current === 'settings') {
+          await refreshDiagnostics(updated, targetScope);
+        }
+        scheduleClientsZipRefresh(updated, targetScope);
+      } catch (err) {
+        recordHandledError('storage', err);
+        setHandledErrors(loadHandledErrors());
+        pushToast('error', 'تعذر حفظ التعديلات على التخزين المحلي. يرجى التحقق من المساحة المتاحة.');
+      }
     },
-    [refreshDiagnostics, scheduleClientsZipRefresh],
+    [pushToast, refreshDiagnostics, scheduleClientsZipRefresh],
   );
 
   // Initialize Firebase Authentication listener (local storage only — no Google Cloud Firestore writes)
@@ -548,6 +909,7 @@ export default function App() {
         return;
       }
 
+      const scope = activeScopeRef.current;
       isSyncingRef.current = true;
       setCloudStatus('syncing');
       setCloudError(null);
@@ -556,13 +918,19 @@ export default function App() {
           token,
           currentDb,
           cloudFileIdRef.current,
+          scope,
         );
+        if (cloudTokenRef.current !== token || activeScopeRef.current !== scope) return;
         cloudFileIdRef.current = meta.id;
         // Also sync the compressed ZIP archive of per-client PDF statements to Google Drive
-        void generateClientsPdfZip(currentDb)
+        void import('./lib/clientsZipBackup')
+          .then(({ generateClientsPdfZip }) => generateClientsPdfZip(currentDb, scope))
           .then(async ({ blob, meta: zipMeta }) => {
+            if (activeScopeRef.current !== scope) return;
             setClientsZipMeta(zipMeta);
-            await uploadZipToDriveQuietly(blob);
+            if (cloudTokenRef.current === token) {
+              await uploadZipToDriveQuietly(blob, scope);
+            }
           })
           .catch(() => {
             // main backup already succeeded; keep zip sync non-blocking
@@ -574,17 +942,26 @@ export default function App() {
         setAwaitingInitialChoice(false);
         setCloudStatus('synced');
         countdownRef.current = AUTO_SYNC_INTERVAL_SECONDS;
+        nextSyncAtRef.current = Date.now() + AUTO_SYNC_INTERVAL_SECONDS * 1000;
         setNextSyncSeconds(AUTO_SYNC_INTERVAL_SECONDS);
         if (force) {
           pushToast('success', 'تم رفع النسخة الاحتياطية وملف ZIP للعملاء إلى Google Drive بنجاح.');
         }
       } catch (err) {
+        if (cloudTokenRef.current !== token) return;
         if (err instanceof DriveAuthError) {
+          forceConsentOnReconnectRef.current = err.needsConsent;
           clearDriveAccessToken();
           setCloudToken(null);
+          cloudTokenRef.current = null;
           setCloudStatus('needs_reauth');
           setCloudError(err.message);
-          pushToast('info', 'انتهت جلسة Google Drive. أعد الربط لاستئناف النسخ التلقائي.');
+          pushToast(
+            'info',
+            err.needsConsent
+              ? 'يرجى إعادة الربط بحساب Google والموافقة على صلاحية Google Drive.'
+              : 'انتهت جلسة Google Drive. أعد الربط لاستئناف النسخ التلقائي.',
+          );
         } else {
           setCloudStatus('error');
           const msg = err instanceof Error ? err.message : 'تعذرت المزامنة مع Google Drive.';
@@ -598,44 +975,169 @@ export default function App() {
     [pushToast, uploadZipToDriveQuietly],
   );
 
-  // Automatic cloud backup check every 30 seconds
+  const isCheckingCloud = cloudStatus === 'checking';
+
+  // Automatic cloud backup every 40 seconds using real wall-clock + Web Worker heartbeat
+  // so timing stays accurate when minimized/backgrounded, plus immediate flush on leave/return/online.
   useEffect(() => {
-    if (!cloudToken || !autoSyncEnabled || awaitingInitialChoice || cloudStatus === 'checking') {
+    if (!cloudToken || !autoSyncEnabled || awaitingInitialChoice || isCheckingCloud) {
       return;
     }
 
-    countdownRef.current = AUTO_SYNC_INTERVAL_SECONDS;
-    setNextSyncSeconds(AUTO_SYNC_INTERVAL_SECONDS);
+    const intervalMs = AUTO_SYNC_INTERVAL_SECONDS * 1000;
+    const resetClock = () => {
+      nextSyncAtRef.current = Date.now() + intervalMs;
+      countdownRef.current = AUTO_SYNC_INTERVAL_SECONDS;
+      setNextSyncSeconds(AUTO_SYNC_INTERVAL_SECONDS);
+    };
+    resetClock();
 
-    const timer = window.setInterval(() => {
+    const registerBackgroundSync = () => {
+      if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+      void navigator.serviceWorker.ready
+        .then((registration) => {
+          const syncManager = (
+            registration as ServiceWorkerRegistration & {
+              sync?: { register: (tag: string) => Promise<void> };
+            }
+          ).sync;
+          if (syncManager && typeof syncManager.register === 'function') {
+            return syncManager.register('smart-debt-sync');
+          }
+          return undefined;
+        })
+        .catch(() => {
+          // Background Sync API is optional (supported mainly on Chromium).
+        });
+    };
+
+    const runCheckTick = () => {
       if (isSyncingRef.current) return;
-      if (countdownRef.current <= 1) {
-        countdownRef.current = AUTO_SYNC_INTERVAL_SECONDS;
-        setNextSyncSeconds(AUTO_SYNC_INTERVAL_SECONDS);
+      const remainingMs = nextSyncAtRef.current - Date.now();
+      if (remainingMs <= 0) {
+        resetClock();
         void performCloudUpload(false);
+        registerBackgroundSync();
       } else {
-        countdownRef.current -= 1;
-        setNextSyncSeconds(countdownRef.current);
+        const remainingSec = Math.max(1, Math.ceil(remainingMs / 1000));
+        countdownRef.current = remainingSec;
+        setNextSyncSeconds(remainingSec);
       }
-    }, 1000);
+    };
 
-    return () => window.clearInterval(timer);
-  }, [cloudToken, autoSyncEnabled, awaitingInitialChoice, cloudStatus, performCloudUpload]);
+    const flushImmediately = (bypassCooldown = false) => {
+      if (isSyncingRef.current) return;
+      const now = Date.now();
+      if (!bypassCooldown && now - lastFlushAtRef.current < 3000) return;
+      lastFlushAtRef.current = now;
+      if (!navigator.onLine) {
+        registerBackgroundSync();
+        return;
+      }
+      resetClock();
+      void performCloudUpload(false);
+    };
+
+    // Inline Web Worker timer resists browser tab-throttling better than window.setInterval
+    let worker: Worker | null = null;
+    let workerUrl: string | null = null;
+    let fallbackTimer: number | null = null;
+
+    if (typeof Worker !== 'undefined' && typeof Blob !== 'undefined') {
+      try {
+        const workerCode = 'setInterval(function(){postMessage(1);}, 1000);';
+        workerUrl = URL.createObjectURL(new Blob([workerCode], { type: 'text/javascript' }));
+        worker = new Worker(workerUrl);
+        worker.onmessage = runCheckTick;
+      } catch {
+        if (workerUrl) {
+          URL.revokeObjectURL(workerUrl);
+          workerUrl = null;
+        }
+        worker = null;
+      }
+    }
+    if (!worker) {
+      fallbackTimer = window.setInterval(runCheckTick, 1000);
+    }
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushImmediately();
+      } else {
+        const currentDb = databaseRef.current;
+        const hasUnsynced =
+          Boolean(currentDb) &&
+          lastUploadedFingerprintRef.current !== computeDatabaseFingerprint(currentDb!);
+        if (hasUnsynced || Date.now() >= nextSyncAtRef.current) {
+          flushImmediately();
+        } else {
+          runCheckTick();
+        }
+      }
+    };
+    const handlePageHide = () => flushImmediately();
+    const handleFocus = () => {
+      const currentDb = databaseRef.current;
+      const hasUnsynced =
+        Boolean(currentDb) &&
+        lastUploadedFingerprintRef.current !== computeDatabaseFingerprint(currentDb!);
+      if (hasUnsynced || Date.now() >= nextSyncAtRef.current) {
+        flushImmediately();
+      }
+    };
+    const handleOnline = () => flushImmediately(true);
+    const handleSwMessage = (event: MessageEvent) => {
+      if (event.data?.type === 'BACKGROUND_SYNC_REQUEST') {
+        flushImmediately();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('beforeunload', handlePageHide);
+    window.addEventListener('focus', handleFocus);
+    window.addEventListener('online', handleOnline);
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    }
+
+    return () => {
+      if (worker) worker.terminate();
+      if (workerUrl) URL.revokeObjectURL(workerUrl);
+      if (fallbackTimer !== null) window.clearInterval(fallbackTimer);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('beforeunload', handlePageHide);
+      window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('online', handleOnline);
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+      }
+    };
+  }, [cloudToken, autoSyncEnabled, awaitingInitialChoice, isCheckingCloud, performCloudUpload]);
 
   const handleCloudConnect = useCallback(async () => {
     setIsSigningInCloud(true);
     setCloudError(null);
     try {
-      const { user, accessToken } = await signInWithGoogleDrive();
+      const forceConsent =
+        cloudStatus === 'needs_reauth' ||
+        forceConsentOnReconnectRef.current ||
+        !cloudTokenRef.current;
+      const { user, accessToken } = await signInWithGoogleDrive({ forceConsent });
+      forceConsentOnReconnectRef.current = false;
       setCloudUser(user);
       setCloudToken(accessToken);
       cloudTokenRef.current = accessToken;
       setCloudStatus('checking');
 
+      const scope = activeScopeRef.current;
       const [existing, existingZip] = await Promise.all([
-        findLatestDriveBackup(accessToken),
-        findLatestClientsZipOnDrive(accessToken).catch(() => null),
+        findLatestDriveBackup(accessToken, scope),
+        findLatestClientsZipOnDrive(accessToken, scope).catch(() => null),
       ]);
+      if (cloudTokenRef.current !== accessToken || activeScopeRef.current !== scope) return;
       setCloudRemoteMeta(existing);
       cloudFileIdRef.current = existing?.id ?? null;
       cloudZipFileIdRef.current = existingZip?.id ?? null;
@@ -644,26 +1146,39 @@ export default function App() {
       if (existing) {
         pushToast('info', 'تم العثور على نسخة احتياطية سابقة في Google Drive.');
       } else {
-        // Immediately store the fresh clients ZIP archive on Google Drive upon signing in
+        // Upload the fresh clients ZIP archive quietly upon signing in
         const currentDb = databaseRef.current;
+        let zipSaved = false;
         if (currentDb) {
-          void generateClientsPdfZip(currentDb)
-            .then(async ({ blob, meta: zipMeta }) => {
-              setClientsZipMeta(zipMeta);
-              await uploadZipToDriveQuietly(blob);
-            })
-            .catch(() => {
-              // non-blocking initial ZIP upload
-            });
+          try {
+            const { generateClientsPdfZip } = await import('./lib/clientsZipBackup');
+            const { blob, meta: zipMeta } = await generateClientsPdfZip(currentDb, scope);
+            if (activeScopeRef.current !== scope) return;
+            setClientsZipMeta(zipMeta);
+            if (cloudTokenRef.current === accessToken) {
+              zipSaved = await uploadZipToDriveQuietly(blob, scope);
+            }
+          } catch {
+            zipSaved = false;
+          }
         }
-        pushToast('success', 'تم ربط Google Drive وحفظ أرشيف العملاء المضغوط تلقائياً.');
+        if (cloudTokenRef.current !== accessToken || activeScopeRef.current !== scope) return;
+        pushToast(
+          'success',
+          zipSaved
+            ? 'تم ربط Google Drive وحفظ أرشيف العملاء المضغوط بنجاح.'
+            : 'تم ربط Google Drive بنجاح. اضغط "رفع أول نسخة" لبدء النسخ التلقائي.',
+        );
       }
     } catch (err) {
       if (err instanceof DriveAuthError) {
+        forceConsentOnReconnectRef.current = err.needsConsent;
         clearDriveAccessToken();
         setCloudToken(null);
+        cloudTokenRef.current = null;
         setCloudStatus('needs_reauth');
         setCloudError(err.message);
+        pushToast('error', err.message);
       } else {
         const message =
           err instanceof Error && err.message
@@ -676,7 +1191,7 @@ export default function App() {
     } finally {
       setIsSigningInCloud(false);
     }
-  }, [pushToast]);
+  }, [cloudStatus, pushToast, uploadZipToDriveQuietly]);
 
   const handleCloudDisconnect = useCallback(() => {
     void (async () => {
@@ -685,6 +1200,7 @@ export default function App() {
       } catch {
         // ignore sign out errors
       }
+      forceConsentOnReconnectRef.current = false;
       setCloudUser(null);
       setCloudToken(null);
       cloudTokenRef.current = null;
@@ -703,9 +1219,10 @@ export default function App() {
 
   const handleCloudToggleAutoSync = useCallback(
     (enabled: boolean) => {
+      const scope = activeScopeRef.current;
       setAutoSyncEnabled(enabled);
       try {
-        window.localStorage.setItem(AUTO_SYNC_PREF_KEY, enabled ? '1' : '0');
+        window.localStorage.setItem(getScopedAutoSyncPrefKey(scope), enabled ? '1' : '0');
       } catch {
         // ignore storage error
       }
@@ -722,19 +1239,20 @@ export default function App() {
   );
 
   const handleCloudConfirmInitialUpload = useCallback(() => {
+    const scope = activeScopeRef.current;
     if (cloudRemoteMeta) {
       setConfirmState({
         open: true,
         title: 'تأكيد استبدال النسخة السحابية',
         description:
-          'توجد نسخة احتياطية سابقة في Google Drive. هل تريد تحديثها واستبدال محتواها ببيانات هذا الجهاز وتفعيل النسخ التلقائي كل 30 ثانية؟',
+          `توجد نسخة احتياطية سابقة في Google Drive. هل تريد تحديثها واستبدال محتواها ببيانات هذا الجهاز وتفعيل النسخ التلقائي كل ${AUTO_SYNC_INTERVAL_SECONDS} ثانية؟`,
         confirmLabel: 'تحديث وتفعيل المزامنة',
         variant: 'primary',
         onConfirm: () => {
           setConfirmState(null);
           setAutoSyncEnabled(true);
           try {
-            window.localStorage.setItem(AUTO_SYNC_PREF_KEY, '1');
+            window.localStorage.setItem(getScopedAutoSyncPrefKey(scope), '1');
           } catch {
             // ignore
           }
@@ -745,7 +1263,7 @@ export default function App() {
     }
     setAutoSyncEnabled(true);
     try {
-      window.localStorage.setItem(AUTO_SYNC_PREF_KEY, '1');
+      window.localStorage.setItem(getScopedAutoSyncPrefKey(scope), '1');
     } catch {
       // ignore
     }
@@ -756,12 +1274,14 @@ export default function App() {
     const token = cloudTokenRef.current;
     const remote = cloudRemoteMeta;
     const currentDb = databaseRef.current;
+    const scope = activeScopeRef.current;
     if (!token || !remote || !currentDb) return;
 
     setIsRestoringCloud(true);
     setCloudError(null);
     try {
       const downloaded = await downloadBackupFromDrive(token, remote.id);
+      if (activeScopeRef.current !== scope) return;
       setConfirmState({
         open: true,
         title: 'تأكيد الاستعادة من Google Drive',
@@ -771,33 +1291,45 @@ export default function App() {
         onConfirm: () => {
           setConfirmState(null);
           void (async () => {
-            const snaps = await createSnapshot(
-              currentDb,
-              'قبل الاستعادة من Google Drive',
-            );
-            setSnapshots(snaps);
-            const restored: LedgerDatabase = {
-              ...downloaded,
-              lastSavedAt: new Date().toISOString(),
-            };
-            await persistDatabase(restored);
-            const fp = computeDatabaseFingerprint(restored);
-            setLastUploadedFingerprint(fp);
-            lastUploadedFingerprintRef.current = fp;
-            setAwaitingInitialChoice(false);
-            setCloudLastSyncedAt(remote.modifiedTime);
-            setCloudStatus('synced');
-            setSelectedContactId(null);
-            countdownRef.current = AUTO_SYNC_INTERVAL_SECONDS;
-            setNextSyncSeconds(AUTO_SYNC_INTERVAL_SECONDS);
-            pushToast('success', 'تمت استعادة الدفتر من Google Drive بنجاح.');
+            try {
+              const snaps = await createSnapshot(
+                currentDb,
+                'قبل الاستعادة من Google Drive',
+                scope,
+              );
+              if (activeScopeRef.current !== scope) return;
+              setSnapshots(snaps);
+              const restored: LedgerDatabase = {
+                ...downloaded,
+                lastSavedAt: new Date().toISOString(),
+              };
+              await persistDatabase(restored, scope);
+              const fp = computeDatabaseFingerprint(restored);
+              setLastUploadedFingerprint(fp);
+              lastUploadedFingerprintRef.current = fp;
+              setAwaitingInitialChoice(false);
+              setCloudLastSyncedAt(remote.modifiedTime);
+              setCloudStatus('synced');
+              setSelectedContactId(null);
+              countdownRef.current = AUTO_SYNC_INTERVAL_SECONDS;
+              nextSyncAtRef.current = Date.now() + AUTO_SYNC_INTERVAL_SECONDS * 1000;
+              setNextSyncSeconds(AUTO_SYNC_INTERVAL_SECONDS);
+              pushToast('success', 'تمت استعادة الدفتر من Google Drive بنجاح.');
+            } catch (restoreErr) {
+              recordHandledError('storage', restoreErr);
+              setHandledErrors(loadHandledErrors());
+              pushToast('error', 'تعذر حفظ النسخة المستعادة محلياً. يرجى المحاولة مرة أخرى.');
+            }
           })();
         },
       });
     } catch (err) {
+      if (cloudTokenRef.current !== token) return;
       if (err instanceof DriveAuthError) {
+        forceConsentOnReconnectRef.current = err.needsConsent;
         clearDriveAccessToken();
         setCloudToken(null);
+        cloudTokenRef.current = null;
         setCloudStatus('needs_reauth');
         setCloudError(err.message);
       } else {
@@ -821,6 +1353,7 @@ export default function App() {
       user: cloudUser,
       status: cloudStatus,
       remoteMeta: cloudRemoteMeta,
+      backupFileName: getDriveBackupFileName(activeScopeKey),
       awaitingInitialChoice,
       lastSyncedAt: cloudLastSyncedAt,
       autoSyncEnabled,
@@ -831,6 +1364,7 @@ export default function App() {
       isRestoring: isRestoringCloud,
     }),
     [
+      activeScopeKey,
       cloudUser,
       cloudStatus,
       cloudRemoteMeta,
@@ -869,10 +1403,11 @@ export default function App() {
     setActivePage(page);
     setSelectedContactId(null);
     setMobileMenuOpen(false);
-    if (page === 'contacts') {
+    if (page === 'contacts' && contactsInitialFilter !== 'all') {
       setContactsInitialFilter('all');
       setContactsViewKey((k) => k + 1);
     }
+    window.scrollTo({ top: 0, behavior: 'auto' });
   };
 
   const navigateContactsWithFilter = (filter: BalanceFilter = 'all') => {
@@ -880,11 +1415,18 @@ export default function App() {
     setContactsViewKey((k) => k + 1);
     setSelectedContactId(null);
     setActivePage('contacts');
+    window.scrollTo({ top: 0, behavior: 'auto' });
   };
 
   const handleToggleTheme = () => {
+    const nextTheme = currentTheme === 'dark' ? 'light' : 'dark';
+    setLoginTheme(nextTheme);
+    try {
+      window.localStorage.setItem(LOGIN_THEME_PREF_KEY, nextTheme);
+    } catch {
+      // ignore storage error
+    }
     if (!database) return;
-    const nextTheme = database.settings.theme === 'dark' ? 'light' : 'dark';
     void persistDatabase({
       ...database,
       settings: { ...database.settings, theme: nextTheme },
@@ -907,34 +1449,62 @@ export default function App() {
   };
 
   // Contact CRUD
-  const handleSaveContact = (input: {
-    name: string;
-    phone: string;
-    category: ContactCategory;
-    notes: string;
-    creditLimit?: number;
-  }) => {
+  const handleSaveContact = (input: ContactModalSubmitData) => {
     if (!database) return;
     const now = new Date().toISOString();
+    const { initialAmount, initialDirection, ...contactFields } = input;
     if (editingContact) {
       const nextContacts = database.contacts.map((c) =>
-        c.id === editingContact.id ? { ...c, ...input, updatedAt: now } : c,
+        c.id === editingContact.id ? { ...c, ...contactFields, updatedAt: now } : c,
       );
       void persistDatabase({ ...database, contacts: nextContacts });
       pushToast('success', 'تم تحديث بيانات الحساب بنجاح.');
     } else {
       const newContact: Contact = {
         id: generateId('ct'),
-        ...input,
+        ...contactFields,
         createdAt: now,
         updatedAt: now,
       };
+      const cleanAmount =
+        typeof initialAmount === 'number' && Number.isFinite(initialAmount) && initialAmount > 0
+          ? roundMoney(initialAmount)
+          : 0;
+      const nextTransactions =
+        cleanAmount > 0
+          ? [
+              {
+                id: generateId('tx'),
+                contactId: newContact.id,
+                type: (initialDirection === 'on_you' ? 'credit' : 'debit') as TransactionType,
+                operationKind: (initialDirection === 'on_you'
+                  ? 'on_you_debt'
+                  : 'for_you_debt') as OperationKind,
+                amount: cleanAmount,
+                description: contactFields.notes.slice(0, 240) || 'رصيد افتتاحي',
+                date: todayISO(),
+                paymentMethod: 'cash' as const,
+                notes: contactFields.notes || undefined,
+                createdAt: now,
+                updatedAt: now,
+              },
+              ...database.transactions,
+            ]
+          : database.transactions;
       void persistDatabase({
         ...database,
         contacts: [newContact, ...database.contacts],
+        transactions: nextTransactions,
       });
-      pushToast('success', `تمت إضافة حساب "${newContact.name}" بنجاح.`);
+      pushToast(
+        'success',
+        cleanAmount > 0
+          ? `تمت إضافة حساب "${newContact.name}" وتسجيل المبلغ بنجاح.`
+          : `تمت إضافة حساب "${newContact.name}" بنجاح.`,
+      );
     }
+    clearContactPickerDraft();
+    setContactModalDraft(null);
     setEditingContact(null);
   };
 
@@ -950,13 +1520,15 @@ export default function App() {
   );
 
   const handleRequestDeleteContact = (contact: Contact) => {
-    if (!database) return;
+    if (!databaseRef.current) return;
     runProtectedAction(
       'delete_contact',
       'التحقق قبل حذف العميل',
       `أدخل بصمة الإصبع أو كلمة مرور الحماية لحذف حساب "${contact.name}"`,
       () => {
-        const txCount = database.transactions.filter((tx) => tx.contactId === contact.id).length;
+        const currentDb = databaseRef.current;
+        if (!currentDb) return;
+        const txCount = currentDb.transactions.filter((tx) => tx.contactId === contact.id).length;
         setConfirmState({
           open: true,
           title: 'حذف الحساب نهائياً',
@@ -969,15 +1541,31 @@ export default function App() {
           onConfirm: () => {
             setConfirmState(null);
             void (async () => {
-              const snaps = await createSnapshot(database, `قبل حذف حساب: ${contact.name}`);
-              setSnapshots(snaps);
-              await persistDatabase({
-                ...database,
-                contacts: database.contacts.filter((c) => c.id !== contact.id),
-                transactions: database.transactions.filter((tx) => tx.contactId !== contact.id),
-              });
-              setSelectedContactId(null);
-              pushToast('success', `تم حذف حساب "${contact.name}" وحفظ نقطة استعادة.`);
+              const latestDb = databaseRef.current;
+              const scope = activeScopeRef.current;
+              if (!latestDb) return;
+              try {
+                const snaps = await createSnapshot(
+                  latestDb,
+                  `قبل حذف حساب: ${contact.name}`,
+                  scope,
+                );
+                if (activeScopeRef.current !== scope) return;
+                setSnapshots(snaps);
+                await persistDatabase(
+                  {
+                    ...latestDb,
+                    contacts: latestDb.contacts.filter((c) => c.id !== contact.id),
+                    transactions: latestDb.transactions.filter((tx) => tx.contactId !== contact.id),
+                  },
+                  scope,
+                );
+                setSelectedContactId((prev) => (prev === contact.id ? null : prev));
+                pushToast('success', `تم حذف حساب "${contact.name}" وحفظ نقطة استعادة.`);
+              } catch (err) {
+                recordHandledError('storage', err);
+                pushToast('error', 'تعذر حذف الحساب حالياً. يرجى المحاولة مرة أخرى.');
+              }
             })();
           },
         });
@@ -1168,18 +1756,21 @@ export default function App() {
   };
 
   const handleRequestDeleteTransaction = (tx: LedgerTransaction) => {
-    if (!database) return;
+    const currentDb = databaseRef.current;
+    if (!currentDb) return;
     setConfirmState({
       open: true,
       title: 'حذف العملية المالية',
-      description: `هل تريد حذف العملية "${tx.description}" بقيمة ${roundMoney(tx.amount)} ${database.settings.currencySymbol}؟`,
+      description: `هل تريد حذف العملية "${tx.description}" بقيمة ${roundMoney(tx.amount)} ${currentDb.settings.currencySymbol}؟`,
       confirmLabel: 'حذف العملية',
       variant: 'danger',
       onConfirm: () => {
         setConfirmState(null);
+        const latestDb = databaseRef.current;
+        if (!latestDb) return;
         void persistDatabase({
-          ...database,
-          transactions: database.transactions.filter((item) => item.id !== tx.id),
+          ...latestDb,
+          transactions: latestDb.transactions.filter((item) => item.id !== tx.id),
         });
         pushToast('success', 'تم حذف العملية وإعادة حساب الرصيد.');
       },
@@ -1194,17 +1785,25 @@ export default function App() {
   };
 
   const handleCreateSnapshot = (reason: string) => {
-    if (!database) return;
+    const currentDb = databaseRef.current;
+    const scope = activeScopeRef.current;
+    if (!currentDb) return;
     void (async () => {
-      const snaps = await createSnapshot(database, reason);
-      setSnapshots(snaps);
-      await refreshDiagnostics(database);
-      pushToast('success', 'تم إنشاء نقطة استعادة جديدة بنجاح.');
+      try {
+        const snaps = await createSnapshot(currentDb, reason, scope);
+        if (activeScopeRef.current !== scope) return;
+        setSnapshots(snaps);
+        await refreshDiagnostics(currentDb, scope);
+        pushToast('success', 'تم إنشاء نقطة استعادة جديدة بنجاح.');
+      } catch (err) {
+        recordHandledError('storage', err);
+        pushToast('error', 'تعذر إنشاء نقطة الاستعادة حالياً.');
+      }
     })();
   };
 
   const handleRestoreSnapshot = (snap: RecoverySnapshot) => {
-    if (!database) return;
+    if (!databaseRef.current) return;
     setConfirmState({
       open: true,
       title: 'استعادة نسخة سابقة',
@@ -1214,85 +1813,125 @@ export default function App() {
       onConfirm: () => {
         setConfirmState(null);
         void (async () => {
-          const snaps = await createSnapshot(database, 'قبل استعادة نقطة سابقة');
-          setSnapshots(snaps);
-          await persistDatabase({
-            ...snap.data,
-            settings: { ...snap.data.settings, theme: database.settings.theme },
-          });
-          setSelectedContactId(null);
-          pushToast('success', 'تمت استعادة نقطة الاستعادة بنجاح.');
+          const latestDb = databaseRef.current;
+          const scope = activeScopeRef.current;
+          if (!latestDb) return;
+          try {
+            const snaps = await createSnapshot(latestDb, 'قبل استعادة نقطة سابقة', scope);
+            if (activeScopeRef.current !== scope) return;
+            setSnapshots(snaps);
+            await persistDatabase(
+              {
+                ...snap.data,
+                settings: { ...snap.data.settings, theme: latestDb.settings.theme },
+              },
+              scope,
+            );
+            setSelectedContactId(null);
+            pushToast('success', 'تمت استعادة نقطة الاستعادة بنجاح.');
+          } catch (err) {
+            recordHandledError('storage', err);
+            pushToast('error', 'تعذر استعادة نقطة الاستعادة حالياً.');
+          }
         })();
       },
     });
   };
 
   const handleDeleteSnapshot = (id: string) => {
+    const scope = activeScopeRef.current;
     void (async () => {
-      const snaps = await deleteSnapshot(id);
-      setSnapshots(snaps);
-      if (database) await refreshDiagnostics(database);
-      pushToast('info', 'تم حذف نقطة الاستعادة.');
+      try {
+        const snaps = await deleteSnapshot(id, scope);
+        if (activeScopeRef.current !== scope) return;
+        setSnapshots(snaps);
+        const latestDb = databaseRef.current;
+        if (latestDb) await refreshDiagnostics(latestDb, scope);
+        pushToast('info', 'تم حذف نقطة الاستعادة.');
+      } catch (err) {
+        recordHandledError('storage', err);
+        pushToast('error', 'تعذر حذف نقطة الاستعادة.');
+      }
     })();
   };
 
   const handleImportDatabase = (imported: LedgerDatabase, mode: 'replace' | 'merge') => {
-    if (!database) return;
+    const startDb = databaseRef.current;
+    const scope = activeScopeRef.current;
+    if (!startDb) return;
     void (async () => {
-      const snaps = await createSnapshot(database, 'قبل استيراد نسخة احتياطية');
-      setSnapshots(snaps);
+      try {
+        const snaps = await createSnapshot(startDb, 'قبل استيراد نسخة احتياطية', scope);
+        if (activeScopeRef.current !== scope) return;
+        setSnapshots(snaps);
 
-      if (mode === 'replace') {
-        const candidate: LedgerDatabase = {
-          ...imported,
-          settings: { ...imported.settings, theme: database.settings.theme },
-        };
-        const { repaired, report } = autoRepairDatabase(candidate);
-        setHealthReport(report);
-        await persistDatabase(repaired);
-        setSelectedContactId(null);
-        pushToast(
-          'success',
-          report.fixesApplied > 0
-            ? `تم استيراد النسخة الاحتياطية مع إصلاح ${report.fixesApplied} ملاحظة تلقائياً.`
-            : 'تم استيراد النسخة الاحتياطية واستبدال الدفتر بنجاح.',
-        );
-      } else {
-        const contactMap = new Map(database.contacts.map((c) => [c.id, c]));
-        for (const c of imported.contacts) {
-          if (!contactMap.has(c.id)) contactMap.set(c.id, c);
+        const latestDb = databaseRef.current ?? startDb;
+        if (mode === 'replace') {
+          const candidate: LedgerDatabase = {
+            ...imported,
+            settings: { ...imported.settings, theme: latestDb.settings.theme },
+          };
+          const { repaired, report } = autoRepairDatabase(candidate, scope);
+          setHealthReport(report);
+          await persistDatabase(repaired, scope);
+          setSelectedContactId(null);
+          pushToast(
+            'success',
+            report.fixesApplied > 0
+              ? `تم استيراد النسخة الاحتياطية مع إصلاح ${report.fixesApplied} ملاحظة تلقائياً.`
+              : 'تم استيراد النسخة الاحتياطية واستبدال الدفتر بنجاح.',
+          );
+        } else {
+          const contactMap = new Map(latestDb.contacts.map((c) => [c.id, c]));
+          for (const c of imported.contacts) {
+            if (!contactMap.has(c.id)) contactMap.set(c.id, c);
+          }
+          const txMap = new Map(latestDb.transactions.map((t) => [t.id, t]));
+          for (const t of imported.transactions) {
+            if (!txMap.has(t.id)) txMap.set(t.id, t);
+          }
+          const { repaired, report } = autoRepairDatabase(
+            {
+              ...latestDb,
+              contacts: Array.from(contactMap.values()),
+              transactions: Array.from(txMap.values()),
+            },
+            scope,
+          );
+          setHealthReport(report);
+          await persistDatabase(repaired, scope);
+          pushToast('success', 'تم دمج بيانات النسخة الاحتياطية وفحص سلامتها بنجاح.');
         }
-        const txMap = new Map(database.transactions.map((t) => [t.id, t]));
-        for (const t of imported.transactions) {
-          if (!txMap.has(t.id)) txMap.set(t.id, t);
-        }
-        const { repaired, report } = autoRepairDatabase({
-          ...database,
-          contacts: Array.from(contactMap.values()),
-          transactions: Array.from(txMap.values()),
-        });
-        setHealthReport(report);
-        await persistDatabase(repaired);
-        pushToast('success', 'تم دمج بيانات النسخة الاحتياطية وفحص سلامتها بنجاح.');
+      } catch (err) {
+        recordHandledError('storage', err);
+        pushToast('error', 'تعذر استيراد النسخة الاحتياطية. لم تتأثر بياناتك الحالية.');
       }
     })();
   };
 
   const handleRunIntegrityCheck = () => {
-    if (!database) return;
+    const currentDb = databaseRef.current;
+    const scope = activeScopeRef.current;
+    if (!currentDb) return;
     void (async () => {
-      const { repaired, changed, report } = autoRepairDatabase(database);
-      if (changed) {
-        const snaps = await createSnapshot(database, 'قبل إصلاح سلامة البيانات');
-        setSnapshots(snaps);
-        await persistDatabase(repaired);
-        setHealthReport(report);
-        pushToast('info', report.summary);
-      } else {
-        // Force a fresh mirror sync check even when no data errors were found
-        await persistDatabase({ ...database, lastSavedAt: new Date().toISOString() });
-        setHealthReport(report);
-        pushToast('success', 'الفحص التلقائي اكتمل: جميع الحسابات والعمليات سليمة والنسختان متطابقتان.');
+      try {
+        const { repaired, changed, report } = autoRepairDatabase(currentDb, scope);
+        if (changed) {
+          const snaps = await createSnapshot(currentDb, 'قبل إصلاح سلامة البيانات', scope);
+          if (activeScopeRef.current !== scope) return;
+          setSnapshots(snaps);
+          await persistDatabase(repaired, scope);
+          setHealthReport(report);
+          pushToast('info', report.summary);
+        } else {
+          // Force a fresh mirror sync check even when no data errors were found
+          await persistDatabase({ ...currentDb, lastSavedAt: new Date().toISOString() }, scope);
+          setHealthReport(report);
+          pushToast('success', 'الفحص التلقائي اكتمل: جميع الحسابات والعمليات سليمة والنسختان متطابقتان.');
+        }
+      } catch (err) {
+        recordHandledError('storage', err);
+        pushToast('error', 'تعذر إكمال فحص سلامة البيانات حالياً.');
       }
     })();
   };
@@ -1304,63 +1943,97 @@ export default function App() {
   };
 
   const handleRequestPersistentStorage = () => {
-    if (!database) return;
+    const currentDb = databaseRef.current;
+    const scope = activeScopeRef.current;
+    if (!currentDb) return;
     void (async () => {
-      const granted = await requestPersistentStorage();
-      await refreshDiagnostics(database);
-      if (granted) {
-        pushToast('success', 'تم تفعيل التخزين الدائم بنجاح — لن يقوم المتصفح بمسح البيانات تلقائياً.');
-      } else {
-        pushToast('info', 'لم يمنح المتصفح صلاحية التخزين الدائم حالياً. يمكنك الاحتفاظ بنسخة PDF احتياطية.');
+      try {
+        const granted = await requestPersistentStorage();
+        const latestDb = databaseRef.current ?? currentDb;
+        await refreshDiagnostics(latestDb, scope);
+        if (granted) {
+          pushToast('success', 'تم تفعيل التخزين الدائم بنجاح — لن يقوم المتصفح بمسح البيانات تلقائياً.');
+        } else {
+          pushToast('info', 'لم يمنح المتصفح صلاحية التخزين الدائم حالياً. يمكنك الاحتفاظ بنسخة PDF احتياطية.');
+        }
+      } catch (err) {
+        recordHandledError('storage', err);
+        pushToast('error', 'تعذر طلب صلاحية التخزين الدائم حالياً.');
       }
     })();
   };
 
   const handleSaveOpfsBackup = () => {
-    if (!database) return;
+    const currentDb = databaseRef.current;
+    const scope = activeScopeRef.current;
+    if (!currentDb) return;
     void (async () => {
-      const ok = await saveOpfsBackup(database);
-      if (ok) {
-        pushToast('success', 'تم حفظ نسخة احتياطية خاصة داخل ملف OPFS على جهازك.');
-      } else {
+      try {
+        const ok = await saveOpfsBackup(currentDb, scope);
+        if (ok) {
+          pushToast('success', 'تم حفظ نسخة احتياطية خاصة داخل ملف OPFS على جهازك.');
+        } else {
+          pushToast('error', 'تعذر الحفظ في ملف OPFS على هذا المتصفح.');
+        }
+      } catch (err) {
+        recordHandledError('storage', err);
         pushToast('error', 'تعذر الحفظ في ملف OPFS على هذا المتصفح.');
       }
     })();
   };
 
   const handleRestoreOpfsBackup = () => {
-    if (!database) return;
+    if (!databaseRef.current) return;
+    const scope = activeScopeRef.current;
     void (async () => {
-      const restored = await loadOpfsBackup();
-      if (!restored) {
-        pushToast('info', 'لا توجد نسخة OPFS محفوظة بعد.');
-        return;
+      try {
+        const restored = await loadOpfsBackup(scope);
+        if (activeScopeRef.current !== scope) return;
+        if (!restored) {
+          pushToast('info', 'لا توجد نسخة OPFS محفوظة بعد.');
+          return;
+        }
+        setConfirmState({
+          open: true,
+          title: 'استعادة من ملف OPFS الخاص',
+          description: `تم العثور على نسخة محفوظة تحتوي على ${restored.contacts.length} حساب و ${restored.transactions.length} عملية. هل تريد استعادتها؟`,
+          confirmLabel: 'استعادة الآن',
+          variant: 'primary',
+          onConfirm: () => {
+            setConfirmState(null);
+            void (async () => {
+              const latestDb = databaseRef.current;
+              if (!latestDb || activeScopeRef.current !== scope) return;
+              try {
+                const snaps = await createSnapshot(latestDb, 'قبل الاستعادة من OPFS', scope);
+                if (activeScopeRef.current !== scope) return;
+                setSnapshots(snaps);
+                await persistDatabase(
+                  {
+                    ...restored,
+                    settings: { ...restored.settings, theme: latestDb.settings.theme },
+                  },
+                  scope,
+                );
+                setSelectedContactId(null);
+                pushToast('success', 'تمت الاستعادة من ملف OPFS بنجاح.');
+              } catch (err) {
+                recordHandledError('storage', err);
+                pushToast('error', 'تعذرت الاستعادة من ملف OPFS حالياً.');
+              }
+            })();
+          },
+        });
+      } catch (err) {
+        recordHandledError('storage', err);
+        pushToast('error', 'تعذر قراءة ملف OPFS على هذا المتصفح.');
       }
-      setConfirmState({
-        open: true,
-        title: 'استعادة من ملف OPFS الخاص',
-        description: `تم العثور على نسخة محفوظة تحتوي على ${restored.contacts.length} حساب و ${restored.transactions.length} عملية. هل تريد استعادتها؟`,
-        confirmLabel: 'استعادة الآن',
-        variant: 'primary',
-        onConfirm: () => {
-          setConfirmState(null);
-          void (async () => {
-            const snaps = await createSnapshot(database, 'قبل الاستعادة من OPFS');
-            setSnapshots(snaps);
-            await persistDatabase({
-              ...restored,
-              settings: { ...restored.settings, theme: database.settings.theme },
-            });
-            setSelectedContactId(null);
-            pushToast('success', 'تمت الاستعادة من ملف OPFS بنجاح.');
-          })();
-        },
-      });
     })();
   };
 
   const handleLoadSampleData = () => {
-    if (!database) return;
+    if (!databaseRef.current) return;
+    const scope = activeScopeRef.current;
     setConfirmState({
       open: true,
       title: 'تحميل بيانات تجريبية',
@@ -1370,19 +2043,28 @@ export default function App() {
       onConfirm: () => {
         setConfirmState(null);
         void (async () => {
-          const snaps = await createSnapshot(database, 'قبل تحميل البيانات التجريبية');
-          setSnapshots(snaps);
-          await persistDatabase(createSampleDatabase(database.settings));
-          setSelectedContactId(null);
-          setActivePage('dashboard');
-          pushToast('success', 'تم تحميل البيانات التجريبية بنجاح.');
+          const latestDb = databaseRef.current;
+          if (!latestDb || activeScopeRef.current !== scope) return;
+          try {
+            const snaps = await createSnapshot(latestDb, 'قبل تحميل البيانات التجريبية', scope);
+            if (activeScopeRef.current !== scope) return;
+            setSnapshots(snaps);
+            await persistDatabase(createSampleDatabase(latestDb.settings), scope);
+            setSelectedContactId(null);
+            setActivePage('dashboard');
+            pushToast('success', 'تم تحميل البيانات التجريبية بنجاح.');
+          } catch (err) {
+            recordHandledError('storage', err);
+            pushToast('error', 'تعذر تحميل البيانات التجريبية حالياً.');
+          }
         })();
       },
     });
   };
 
   const handleClearAllData = () => {
-    if (!database) return;
+    if (!databaseRef.current) return;
+    const scope = activeScopeRef.current;
     setConfirmState({
       open: true,
       title: 'مسح جميع السجلات',
@@ -1392,19 +2074,30 @@ export default function App() {
       onConfirm: () => {
         setConfirmState(null);
         void (async () => {
-          const snaps = await createSnapshot(database, 'قبل مسح جميع السجلات');
-          setSnapshots(snaps);
-          await persistDatabase({
-            schemaVersion: 2,
-            contacts: [],
-            transactions: [],
-            settings: database.settings ?? DEFAULT_SETTINGS,
-            lastSavedAt: new Date().toISOString(),
-            initialized: true,
-          });
-          setSelectedContactId(null);
-          setActivePage('dashboard');
-          pushToast('success', 'تم تفريغ الدفتر وحفظ نسخة استعادة احتياطية.');
+          const latestDb = databaseRef.current;
+          if (!latestDb || activeScopeRef.current !== scope) return;
+          try {
+            const snaps = await createSnapshot(latestDb, 'قبل مسح جميع السجلات', scope);
+            if (activeScopeRef.current !== scope) return;
+            setSnapshots(snaps);
+            await persistDatabase(
+              {
+                schemaVersion: 2,
+                contacts: [],
+                transactions: [],
+                settings: latestDb.settings ?? DEFAULT_SETTINGS,
+                lastSavedAt: new Date().toISOString(),
+                initialized: true,
+              },
+              scope,
+            );
+            setSelectedContactId(null);
+            setActivePage('dashboard');
+            pushToast('success', 'تم تفريغ الدفتر وحفظ نسخة استعادة احتياطية.');
+          } catch (err) {
+            recordHandledError('storage', err);
+            pushToast('error', 'تعذر مسح السجلات حالياً.');
+          }
         })();
       },
     });
@@ -1412,36 +2105,45 @@ export default function App() {
 
   const isDeveloperSession = authState.loggedIn && authState.sessionRole === 'developer';
 
-  const activeMerchant = useMemo(() => {
-    if (!authState.loggedIn || authState.sessionRole !== 'merchant' || !authState.activeMerchantId) {
-      return null;
-    }
-    return authState.merchants.find((m) => m.id === authState.activeMerchantId) ?? null;
-  }, [authState]);
-
   const effectiveReminderSettings = useMemo(() => {
     if (!database) return null;
     const linkedCard =
-      activeMerchant?.mastercardNumber?.trim() || authState.mastercardNumber?.trim() || '';
+      activeMerchant?.mastercardNumber?.trim() ||
+      devSession?.mastercardNumber?.trim() ||
+      authState.mastercardNumber?.trim() ||
+      '';
     if (!linkedCard) return database.settings;
     return { ...database.settings, mastercardNumber: linkedCard };
-  }, [database, activeMerchant, authState.mastercardNumber]);
-
-  const securityScopeKey = useMemo(() => {
-    if (authState.sessionRole === 'developer') return 'developer';
-    return authState.activeMerchantId ?? 'primary';
-  }, [authState.sessionRole, authState.activeMerchantId]);
+  }, [database, activeMerchant, devSession, authState.mastercardNumber]);
 
   useEffect(() => {
-    setSecurityConfig(loadSecurityConfig(securityScopeKey));
-  }, [securityScopeKey]);
+    setSecurityConfig(loadSecurityConfig(activeScopeKey));
+  }, [activeScopeKey]);
 
   const handleUpdateSecurityConfig = useCallback(
     (next: SecurityConfig) => {
-      const saved = saveSecurityConfig(securityScopeKey, next);
+      const saved = saveSecurityConfig(activeScopeKey, next);
       setSecurityConfig(saved);
     },
-    [securityScopeKey],
+    [activeScopeKey],
+  );
+
+  const handleLogout = useCallback(
+    (toastMessage = 'تم قفل التطبيق وتسجيل الخروج. بياناتك محفوظة بأمان.') => {
+      resetWorkspaceUiState();
+      resetCloudSessionInMemory(true);
+      clearContactPickerDraft();
+      setDatabase(null);
+      databaseRef.current = null;
+      setLoadedScopeKey(null);
+      setDevSession(null);
+      setAuthState((prev) => logoutApp(prev));
+      if (firebaseUser) {
+        void signOutFirebase().catch(() => {});
+      }
+      pushToast('info', toastMessage);
+    },
+    [firebaseUser, pushToast, resetCloudSessionInMemory, resetWorkspaceUiState],
   );
 
   useEffect(() => {
@@ -1449,6 +2151,17 @@ export default function App() {
       setActivePage('dashboard');
     }
   }, [isDeveloperSession, activePage]);
+
+  const openCloudSync = () => {
+    if (isDeveloperSession) {
+      navigate('settings');
+      return;
+    }
+    navigate('security');
+    window.setTimeout(() => {
+      document.getElementById('cloud-sync-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 180);
+  };
 
   const navItems: { id: ActivePage; label: string; icon: typeof LayoutDashboard; count?: number }[] = [
     { id: 'dashboard', label: 'لوحة التحكم', icon: LayoutDashboard },
@@ -1466,7 +2179,7 @@ export default function App() {
       : []),
   ];
 
-  if (loading || !database || !firebaseAuthReady) {
+  if (!firebaseAuthReady) {
     return (
       <div className="min-h-dvh w-full flex items-center justify-center bg-[#f7f5ef] dark:bg-navy-950">
         <div className="text-center space-y-4">
@@ -1476,7 +2189,7 @@ export default function App() {
               دفتر الديون الذكي
             </p>
             <p className="text-xs font-medium text-slate-600 dark:text-[#96a7b9]">
-              جاري تحميل قاعدة البيانات والمصادقة...
+              جاري تهيئة المصادقة الآمنة...
             </p>
           </div>
         </div>
@@ -1484,37 +2197,57 @@ export default function App() {
     );
   }
 
-  if (!authState.loggedIn && !firebaseUser) {
+  if (!isAuthenticated) {
     return (
       <>
         <LoginView
           authState={authState}
-          businessName={database.settings.businessName}
+          businessName={DEFAULT_SETTINGS.businessName}
           theme={currentTheme}
           onToggleTheme={handleToggleTheme}
           onAuthChange={setAuthState}
-          onLoginSuccess={(isFirstSetup, role, merchantName) => {
-            setAppUnlocked(false);
-            setPendingVerification(null);
+          onLoginSuccess={(isFirstSetup, role, merchantName, nextDevSession) => {
+            resetWorkspaceUiState();
+            resetCloudSessionInMemory(true);
+            setDevSession(nextDevSession ?? null);
             const cleanName = merchantName?.trim();
             pushToast(
               'success',
               role === 'developer'
                 ? 'مرحباً بك في وضع المطور للبرمجيات — واجهة الإعدادات متاحة الآن.'
                 : isFirstSetup
-                  ? 'تم حفظ بيانات الدخول داخل التطبيق وتسجيل دخولك بنجاح.'
+                  ? 'تم إنشاء قاعدة بياناتك المعزولة وتسجيل دخولك بنجاح.'
                   : cleanName
-                    ? `مرحباً بعودتك، ${cleanName}! تم تسجيل الدخول بنجاح.`
-                    : 'مرحباً بعودتك! تم تسجيل الدخول بنجاح.',
+                    ? `مرحباً بعودتك، ${cleanName}! تم فتح قاعدة بياناتك الخاصة.`
+                    : 'مرحباً بعودتك! تم فتح قاعدة بياناتك الخاصة.',
             );
           }}
           onNotify={(type, message) => pushToast(type, message)}
         />
+        <PWAStatusBanner />
         <ToastContainer
           toasts={toasts}
           onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
         />
       </>
+    );
+  }
+
+  if (loading || !database || loadedScopeKey !== activeScopeKey) {
+    return (
+      <div className="min-h-dvh w-full flex items-center justify-center bg-[#f7f5ef] dark:bg-navy-950">
+        <div className="text-center space-y-4">
+          <BrandLogo size="xl" className="mx-auto" />
+          <div className="space-y-1">
+            <p className="font-display text-lg font-bold text-navy-900 dark:text-gold-300">
+              دفتر الديون الذكي
+            </p>
+            <p className="text-xs font-medium text-slate-600 dark:text-[#96a7b9]">
+              جاري فتح قاعدة البيانات المعزولة الخاصة بالحساب...
+            </p>
+          </div>
+        </div>
+      </div>
     );
   }
 
@@ -1578,50 +2311,54 @@ export default function App() {
             تسجيل عملية سريعة
           </button>
 
-          {isDeveloperSession && (
-            <button
-              type="button"
-              onClick={() => navigate('settings')}
-              className={`w-full flex items-center justify-between px-3.5 py-2 rounded-lg text-xs font-medium transition-colors ${
-                cloudStatus === 'synced'
-                  ? 'bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 border border-emerald-200/70 dark:border-emerald-800/60'
-                  : cloudStatus === 'syncing' || cloudStatus === 'checking'
-                    ? 'bg-gold-500/15 text-gold-700 dark:text-gold-300 border border-gold-500/30'
-                    : cloudStatus === 'error' || cloudStatus === 'needs_reauth' || cloudStatus === 'offline'
-                      ? 'bg-amber-50/70 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300 border border-amber-200/70 dark:border-amber-800/60'
-                      : 'text-slate-600 dark:text-[#96a7b9] hover:bg-slate-100 dark:hover:bg-navy-800'
-              }`}
-            >
-              <span className="inline-flex items-center gap-2 truncate">
-                {cloudStatus === 'syncing' || cloudStatus === 'checking' ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                ) : cloudStatus === 'disconnected' || cloudStatus === 'offline' ? (
-                  <CloudOff className="w-3.5 h-3.5 shrink-0" />
-                ) : (
-                  <Cloud className="w-3.5 h-3.5 shrink-0" />
-                )}
-                <span className="truncate">
-                  {cloudStatus === 'synced'
-                    ? autoSyncEnabled && !awaitingInitialChoice
-                      ? `Drive · ${nextSyncSeconds}ث`
-                      : 'Drive متصل'
-                    : cloudStatus === 'syncing'
-                      ? 'جارٍ النسخ...'
-                      : cloudStatus === 'checking'
-                        ? 'فحص Drive...'
-                        : cloudStatus === 'ready'
-                          ? 'تأكيد Drive'
-                          : cloudStatus === 'needs_reauth'
-                            ? 'أعد ربط Drive'
-                            : cloudStatus === 'offline'
-                              ? 'دون إنترنت'
-                              : cloudStatus === 'error'
-                                ? 'خطأ في Drive'
-                                : 'النسخ السحابي'}
-                </span>
+          <button
+            type="button"
+            onClick={openCloudSync}
+            className={`w-full flex items-center justify-between px-3.5 py-2 rounded-lg text-xs font-medium transition-colors ${
+              cloudStatus === 'synced'
+                ? 'bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 border border-emerald-200/70 dark:border-emerald-800/60'
+                : cloudStatus === 'syncing' || cloudStatus === 'checking'
+                  ? 'bg-gold-500/15 text-gold-700 dark:text-gold-300 border border-gold-500/30'
+                  : cloudStatus === 'error' || cloudStatus === 'needs_reauth' || cloudStatus === 'offline'
+                    ? 'bg-amber-50/70 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300 border border-amber-200/70 dark:border-amber-800/60'
+                    : 'text-slate-600 dark:text-[#96a7b9] hover:bg-slate-100 dark:hover:bg-navy-800'
+            }`}
+          >
+            <span className="inline-flex items-center gap-2 truncate">
+              {cloudStatus === 'syncing' || cloudStatus === 'checking' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              ) : cloudStatus === 'disconnected' || cloudStatus === 'offline' ? (
+                <CloudOff className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <Cloud className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span className="truncate">
+                {cloudStatus === 'synced'
+                  ? autoSyncEnabled && !awaitingInitialChoice
+                    ? `Drive · ${nextSyncSeconds}ث`
+                    : 'Drive متصل'
+                  : cloudStatus === 'syncing'
+                    ? 'جارٍ النسخ...'
+                    : cloudStatus === 'checking'
+                      ? 'فحص Drive...'
+                      : cloudStatus === 'ready'
+                        ? 'تأكيد Drive'
+                        : cloudStatus === 'needs_reauth'
+                          ? 'أعد ربط Drive'
+                          : cloudStatus === 'offline'
+                            ? 'دون إنترنت'
+                            : cloudStatus === 'error'
+                              ? 'خطأ في Drive'
+                              : 'المزامنة السحابية (Drive)'}
               </span>
-            </button>
-          )}
+            </span>
+          </button>
+
+          <PWAInstallButton
+            variant="sidebar"
+            apkDownloadUrl={authState.apkDownloadUrl}
+            onNotify={(type, message) => pushToast(type, message)}
+          />
 
           <div
             className="grid grid-cols-2 gap-1.5"
@@ -1708,16 +2445,7 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => {
-              setAppUnlocked(false);
-              setPendingVerification(null);
-              setAuthState((prev) => logoutApp(prev));
-              if (firebaseUser) {
-                clearDriveAccessToken();
-                void signOutFirebase().catch(() => {});
-              }
-              pushToast('info', 'تم قفل التطبيق وتسجيل الخروج. بياناتك محفوظة بأمان.');
-            }}
+            onClick={() => handleLogout()}
             className="w-full flex items-center justify-between px-3.5 py-2 rounded-lg text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/35 transition-colors"
           >
             <span>قفل التطبيق / خروج</span>
@@ -1785,6 +2513,42 @@ export default function App() {
               })}
             </nav>
             <div className="p-4 border-t border-[#e4decf] dark:border-navy-800 space-y-2">
+              <button
+                type="button"
+                onClick={openCloudSync}
+                className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-lg text-xs font-semibold border transition-colors ${
+                  cloudStatus === 'synced'
+                    ? 'bg-emerald-50/70 dark:bg-emerald-950/35 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                    : cloudStatus === 'syncing' || cloudStatus === 'checking'
+                      ? 'bg-gold-500/15 text-gold-700 dark:text-gold-300 border-gold-500/35'
+                      : cloudStatus === 'error' || cloudStatus === 'needs_reauth' || cloudStatus === 'offline'
+                        ? 'bg-amber-50/70 dark:bg-amber-950/35 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800'
+                        : 'bg-[#f7f5ef] dark:bg-navy-850 border-[#e4decf] dark:border-navy-700 text-navy-800 dark:text-[#dfd9c8]'
+                }`}
+              >
+                <span className="inline-flex items-center gap-2 truncate">
+                  {cloudStatus === 'syncing' || cloudStatus === 'checking' ? (
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                  ) : cloudStatus === 'disconnected' || cloudStatus === 'offline' ? (
+                    <CloudOff className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <Cloud className="w-4 h-4 shrink-0" />
+                  )}
+                  <span>
+                    {cloudStatus === 'synced'
+                      ? 'Google Drive متصل'
+                      : cloudStatus === 'needs_reauth'
+                        ? 'إعادة ربط Google Drive'
+                        : 'المزامنة السحابية (Drive)'}
+                  </span>
+                </span>
+              </button>
+              <PWAInstallButton
+                variant="drawer"
+                apkDownloadUrl={authState.apkDownloadUrl}
+                onAction={() => setMobileMenuOpen(false)}
+                onNotify={(type, message) => pushToast(type, message)}
+              />
               <div
                 className="grid grid-cols-2 gap-1.5"
                 role="group"
@@ -1834,15 +2598,7 @@ export default function App() {
               )}
               <button
                 type="button"
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  setAuthState((prev) => logoutApp(prev));
-                  if (firebaseUser) {
-                    clearDriveAccessToken();
-                    void signOutFirebase().catch(() => {});
-                  }
-                  pushToast('info', 'تم قفل التطبيق وتسجيل الخروج. بياناتك محفوظة بأمان.');
-                }}
+                onClick={() => handleLogout()}
                 className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-lg text-sm font-medium text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/30"
               >
                 <span>قفل التطبيق / خروج</span>
@@ -1880,30 +2636,34 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {isDeveloperSession && (
-              <button
-                type="button"
-                onClick={() => navigate('settings')}
-                aria-label="حالة المزامنة السحابية"
-                className={`p-2 rounded-lg border transition-colors ${
-                  cloudStatus === 'synced'
-                    ? 'bg-emerald-50 dark:bg-emerald-950/35 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
-                    : cloudStatus === 'syncing' || cloudStatus === 'checking'
-                      ? 'bg-gold-500/15 border-gold-500/35 text-gold-700 dark:text-gold-300'
-                      : cloudStatus === 'error' || cloudStatus === 'needs_reauth' || cloudStatus === 'offline'
-                        ? 'bg-amber-50 dark:bg-amber-950/35 border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-300'
-                        : 'border-[#e4decf] dark:border-navy-700 text-slate-500 dark:text-[#96a7b9]'
-                }`}
-              >
-                {cloudStatus === 'syncing' || cloudStatus === 'checking' ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : cloudStatus === 'disconnected' || cloudStatus === 'offline' ? (
-                  <CloudOff className="w-4 h-4" />
-                ) : (
-                  <Cloud className="w-4 h-4" />
-                )}
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={openCloudSync}
+              aria-label="حالة المزامنة السحابية (Google Drive)"
+              title="المزامنة السحابية (Google Drive)"
+              className={`p-2 rounded-lg border transition-colors ${
+                cloudStatus === 'synced'
+                  ? 'bg-emerald-50 dark:bg-emerald-950/35 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                  : cloudStatus === 'syncing' || cloudStatus === 'checking'
+                    ? 'bg-gold-500/15 border-gold-500/35 text-gold-700 dark:text-gold-300'
+                    : cloudStatus === 'error' || cloudStatus === 'needs_reauth' || cloudStatus === 'offline'
+                      ? 'bg-amber-50 dark:bg-amber-950/35 border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-300'
+                      : 'border-[#e4decf] dark:border-navy-700 text-slate-500 dark:text-[#96a7b9]'
+              }`}
+            >
+              {cloudStatus === 'syncing' || cloudStatus === 'checking' ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : cloudStatus === 'disconnected' || cloudStatus === 'offline' ? (
+                <CloudOff className="w-4 h-4" />
+              ) : (
+                <Cloud className="w-4 h-4" />
+              )}
+            </button>
+            <PWAInstallButton
+              variant="compact"
+              apkDownloadUrl={authState.apkDownloadUrl}
+              onNotify={(type, message) => pushToast(type, message)}
+            />
             <button
               type="button"
               onClick={() => setTxModalState({ open: true, type: 'debit', contactId: selectedContactId })}
@@ -1920,6 +2680,7 @@ export default function App() {
             key={selectedSummary ? `contact-${selectedSummary.contact.id}` : activePage}
             className="animate-view-enter"
           >
+          <Suspense fallback={<ViewLoadingFallback />}>
           {selectedSummary ? (
             <ContactDetailView
               summary={selectedSummary}
@@ -2020,6 +2781,13 @@ export default function App() {
             <SecurityView
               config={securityConfig}
               merchantName={activeMerchant?.name}
+              cloud={cloudUIState}
+              onCloudConnect={handleCloudConnect}
+              onCloudDisconnect={handleCloudDisconnect}
+              onCloudToggleAutoSync={handleCloudToggleAutoSync}
+              onCloudSyncNow={() => void performCloudUpload(true)}
+              onCloudRequestRestore={() => void handleCloudRequestRestore()}
+              onCloudConfirmInitialUpload={handleCloudConfirmInitialUpload}
               onUpdateConfig={handleUpdateSecurityConfig}
               onRequireVerification={(desc, onVerified) => {
                 setPendingVerification({
@@ -2061,6 +2829,8 @@ export default function App() {
               onLoadSampleData={handleLoadSampleData}
               onClearAllData={handleClearAllData}
               authState={authState}
+              devSession={devSession}
+              onDevSessionChange={setDevSession}
               onAuthChange={setAuthState}
               onNotify={(type, message) => pushToast(type, message)}
             />
@@ -2087,6 +2857,7 @@ export default function App() {
               onNavigateTransactions={() => navigate('transactions')}
             />
           )}
+          </Suspense>
           </div>
         </main>
       </div>
@@ -2137,8 +2908,25 @@ export default function App() {
       <ContactModal
         open={contactModalOpen}
         editingContact={editingContact}
+        initialDraft={contactModalDraft}
+        currencyCode={database.settings.currencyCode}
         currencySymbol={database.settings.currencySymbol}
+        onBeforePickContact={(draft) => {
+          saveContactPickerDraft({
+            ...draft,
+            editingContactId: editingContact?.id ?? null,
+            activePage,
+            selectedContactId,
+            wasUnlocked: appUnlocked,
+            savedAt: Date.now(),
+          });
+        }}
+        onAfterPickContact={() => {
+          clearContactPickerDraft();
+        }}
         onClose={() => {
+          clearContactPickerDraft();
+          setContactModalDraft(null);
           setContactModalOpen(false);
           setEditingContact(null);
         }}
@@ -2154,6 +2942,7 @@ export default function App() {
         defaultAmount={txModalState.amount}
         defaultDescription={txModalState.description}
         editingTransaction={txModalState.editing}
+        currencyCode={database.settings.currencyCode}
         currencySymbol={database.settings.currencySymbol}
         defaultDueDays={database.settings.defaultDueDays}
         onClose={() => setTxModalState({ open: false })}
@@ -2196,16 +2985,7 @@ export default function App() {
           setAppUnlocked(true);
           pushToast('success', 'تم التحقق وفتح التطبيق بنجاح.');
         }}
-        onLogout={() => {
-          setAppUnlocked(false);
-          setPendingVerification(null);
-          setAuthState((prev) => logoutApp(prev));
-          if (firebaseUser) {
-            clearDriveAccessToken();
-            void signOutFirebase().catch(() => {});
-          }
-          pushToast('info', 'تم تسجيل الخروج والعودة إلى شاشة الدخول.');
-        }}
+        onLogout={() => handleLogout('تم تسجيل الخروج والعودة إلى شاشة الدخول.')}
       />
 
       <SecurityPromptModal
@@ -2222,6 +3002,7 @@ export default function App() {
         onCancel={() => setPendingVerification(null)}
       />
 
+      <PWAStatusBanner />
       <ToastContainer
         toasts={toasts}
         onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}

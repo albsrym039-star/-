@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react';
-import { Edit3, Plus, Search, Trash2 } from 'lucide-react';
+import { useDeferredValue, useEffect, useMemo, useState } from 'react';
+import { Edit3, Plus, Search, Trash2, X } from 'lucide-react';
 import type { Contact, LedgerSettings, LedgerTransaction, PaymentMethod } from '../types';
 import {
   formatDateArabic,
@@ -30,15 +30,21 @@ export function TransactionsView({
   onOpenContact,
 }: TransactionsViewProps) {
   const [search, setSearch] = useState('');
+  const deferredSearch = useDeferredValue(search);
   const [typeFilter, setTypeFilter] = useState<'all' | 'debit' | 'credit'>('all');
   const [methodFilter, setMethodFilter] = useState<'all' | PaymentMethod>('all');
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
+  const [visibleCount, setVisibleCount] = useState(50);
+
+  useEffect(() => {
+    setVisibleCount(50);
+  }, [deferredSearch, typeFilter, methodFilter, fromDate, toDate]);
 
   const contactMap = useMemo(() => new Map(contacts.map((c) => [c.id, c])), [contacts]);
 
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     return [...transactions]
       .filter((tx) => {
         if (typeFilter !== 'all' && tx.type !== typeFilter) return false;
@@ -58,7 +64,13 @@ export function TransactionsView({
         if (a.date !== b.date) return b.date.localeCompare(a.date);
         return b.createdAt.localeCompare(a.createdAt);
       });
-  }, [transactions, search, typeFilter, methodFilter, fromDate, toDate, contactMap]);
+  }, [transactions, deferredSearch, typeFilter, methodFilter, fromDate, toDate, contactMap]);
+
+  const visibleTransactions = useMemo(
+    () => filtered.slice(0, visibleCount),
+    [filtered, visibleCount],
+  );
+  const remainingCount = filtered.length - visibleTransactions.length;
 
   const totals = useMemo(() => {
     let debit = 0;
@@ -108,12 +120,24 @@ export function TransactionsView({
           <div className="relative col-span-2 md:col-span-5">
             <Search className="w-4 h-4 text-slate-400 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
-              type="text"
+              type="search"
+              enterKeyHint="search"
+              autoComplete="off"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="ابحث بالاسم، الوصف، أو رقم المرجع..."
-              className="w-full pr-10 pl-3.5 py-2 rounded-lg bg-[#f7f5ef] dark:bg-navy-850 border border-[#e4decf] dark:border-navy-700 text-sm text-navy-900 dark:text-[#f4f1e8] focus:outline-none focus:ring-2 focus:ring-gold-500/30 focus:border-gold-500"
+              className="w-full pr-10 pl-9 py-2 rounded-lg bg-[#f7f5ef] dark:bg-navy-850 border border-[#e4decf] dark:border-navy-700 text-sm text-navy-900 dark:text-[#f4f1e8] focus:outline-none focus:ring-2 focus:ring-gold-500/30 focus:border-gold-500 [&::-webkit-search-cancel-button]:hidden"
             />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                aria-label="مسح البحث"
+                className="p-1 rounded-md text-slate-400 hover:text-navy-900 dark:hover:text-[#f4f1e8] absolute left-2 top-1/2 -translate-y-1/2 transition-colors"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
 
           <select
@@ -222,10 +246,10 @@ export function TransactionsView({
           <>
             {/* Mobile compact transaction list */}
             <div className="md:hidden divide-y divide-[#ece7da] dark:divide-navy-800">
-              {filtered.map((tx) => {
+              {visibleTransactions.map((tx) => {
                 const contact = contactMap.get(tx.contactId);
                 return (
-                  <div key={tx.id} className="p-4 space-y-2">
+                  <div key={tx.id} className="cv-auto p-4 space-y-2">
                     <div className="flex items-start justify-between gap-3">
                       <div className="min-w-0 flex-1">
                         {contact ? (
@@ -322,7 +346,7 @@ export function TransactionsView({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#ece7da] dark:divide-navy-800">
-                  {filtered.map((tx) => {
+                  {visibleTransactions.map((tx) => {
                     const contact = contactMap.get(tx.contactId);
                     return (
                       <tr
@@ -410,6 +434,18 @@ export function TransactionsView({
           </>
         )}
       </div>
+
+      {remainingCount > 0 && (
+        <div className="flex justify-center pt-1">
+          <button
+            type="button"
+            onClick={() => setVisibleCount((prev) => prev + 50)}
+            className="btn-press px-5 py-2.5 rounded-xl border border-gold-500/40 bg-white dark:bg-navy-900 hover:bg-gold-500/10 text-sm font-semibold text-navy-900 dark:text-gold-200 transition-colors"
+          >
+            عرض المزيد (متبقي {remainingCount})
+          </button>
+        </div>
+      )}
     </div>
   );
 }

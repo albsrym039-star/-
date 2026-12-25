@@ -13,9 +13,19 @@ import {
   PAYMENT_METHOD_LABELS,
   todayISO,
 } from './format';
+import { normalizeStorageScope } from './storage';
+import {
+  saveClientsZipMeta,
+  type ClientsZipMeta,
+} from './clientsZipMeta';
 
-const OPFS_ZIP_FILENAME = 'smart_debt_clients_statements.zip';
-const META_STORAGE_KEY = 'smart_debt_clients_zip_meta_v1';
+export { loadClientsZipMeta, triggerZipDownload, type ClientsZipMeta } from './clientsZipMeta';
+
+const OPFS_ZIP_PREFIX = 'smart_debt_clients_statements';
+
+function getScopedZipFilename(scopeKey?: string | null): string {
+  return `${OPFS_ZIP_PREFIX}__${normalizeStorageScope(scopeKey)}.zip`;
+}
 
 // Crisp A4 canvas size (~120 DPI for sharp Arabic text and compact ZIP size on phones)
 const PAGE_W = 1080;
@@ -39,13 +49,6 @@ const COLORS = {
   rose: '#be123c',
   white: '#ffffff',
 };
-
-export interface ClientsZipMeta {
-  updatedAt: string;
-  contactsCount: number;
-  transactionsCount: number;
-  sizeBytes: number;
-}
 
 export interface ClientsZipResult {
   blob: Blob;
@@ -421,36 +424,11 @@ function sanitizePdfFilename(name: string, usedNames: Set<string>): string {
   return candidate;
 }
 
-export function loadClientsZipMeta(): ClientsZipMeta | null {
-  try {
-    const raw = window.localStorage.getItem(META_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<ClientsZipMeta>;
-    if (!parsed || typeof parsed.updatedAt !== 'string') return null;
-    return {
-      updatedAt: parsed.updatedAt,
-      contactsCount: Number(parsed.contactsCount) || 0,
-      transactionsCount: Number(parsed.transactionsCount) || 0,
-      sizeBytes: Number(parsed.sizeBytes) || 0,
-    };
-  } catch {
-    return null;
-  }
-}
-
-function saveClientsZipMeta(meta: ClientsZipMeta): void {
-  try {
-    window.localStorage.setItem(META_STORAGE_KEY, JSON.stringify(meta));
-  } catch {
-    // ignore storage errors
-  }
-}
-
-async function persistZipToOpfs(blob: Blob): Promise<void> {
+async function persistZipToOpfs(blob: Blob, scopeKey?: string | null): Promise<void> {
   try {
     if (typeof navigator === 'undefined' || !navigator.storage?.getDirectory) return;
     const root = await navigator.storage.getDirectory();
-    const handle = await root.getFileHandle(OPFS_ZIP_FILENAME, { create: true });
+    const handle = await root.getFileHandle(getScopedZipFilename(scopeKey), { create: true });
     const writable = await handle.createWritable();
     await writable.write(blob);
     await writable.close();
@@ -465,6 +443,7 @@ async function persistZipToOpfs(blob: Blob): Promise<void> {
  */
 export async function generateClientsPdfZip(
   database: LedgerDatabase,
+  scopeKey?: string | null,
 ): Promise<ClientsZipResult> {
   await ensureFontsReady();
 
@@ -515,23 +494,12 @@ export async function generateClientsPdfZip(
     sizeBytes: blob.size,
   };
 
-  saveClientsZipMeta(meta);
-  await persistZipToOpfs(blob);
+  saveClientsZipMeta(meta, scopeKey);
+  await persistZipToOpfs(blob, scopeKey);
 
   return {
     blob,
     filename: `دفتر-الديون-كشوفات-العملاء-${todayISO()}.zip`,
     meta,
   };
-}
-
-export function triggerZipDownload(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
