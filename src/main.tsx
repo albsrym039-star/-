@@ -2,7 +2,6 @@ import {createRoot} from 'react-dom/client';
 import {registerSW} from 'virtual:pwa-register';
 import App from './App.tsx';
 import {ErrorBoundary} from './components/ErrorBoundary.tsx';
-import {notifyPWAUpdateAvailable} from './components/PWAStatusBanner.tsx';
 import {initInstallPrompt} from './lib/installPrompt.ts';
 import './index.css';
 
@@ -19,10 +18,28 @@ if (
   const updateSW = registerSW({
     immediate: true,
     onNeedRefresh() {
-      notifyPWAUpdateAvailable(() => updateSW(true));
+      void updateSW(true).catch((error: unknown) => {
+        console.warn('Unable to apply the available app update.', error);
+      });
     },
-    onRegisterError() {
-      // Ignore registration failures in restricted iframe/WebView contexts.
+    onRegisteredSW(_swUrl, registration) {
+      if (!registration) return;
+
+      const checkForUpdates = () => {
+        if (navigator.onLine && document.visibilityState === 'visible') {
+          void registration.update().catch((error: unknown) => {
+            console.warn('Unable to check for app updates.', error);
+          });
+        }
+      };
+
+      window.addEventListener('online', checkForUpdates);
+      document.addEventListener('visibilitychange', checkForUpdates);
+      window.setInterval(checkForUpdates, 5 * 60 * 1000);
+      checkForUpdates();
+    },
+    onRegisterError(error) {
+      console.warn('Unable to register the app service worker.', error);
     },
   });
 }
