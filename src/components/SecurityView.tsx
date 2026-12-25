@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
+import { Capacitor } from '@capacitor/core';
 import {
   CheckCircle2,
   Eye,
@@ -704,7 +705,9 @@ export function SecurityView({
                 </span>
                 <p className="text-xs text-slate-600 dark:text-[#9eb0c4] leading-relaxed">
                   {bioSupported === false
-                    ? 'متصفحك الحالي أو الاتصال لا يدعم مستشعر البصمة مباشرة. يمكنك الاعتماد على كلمة مرور الحماية كبديل آمن وموثوق.'
+                    ? Capacitor.isNativePlatform()
+                      ? 'لم يعثر التطبيق على بصمة إصبع مسجلة أو متاحة. سجّل بصمة من إعدادات أمان الهاتف ثم أعد المحاولة.'
+                      : 'المتصفح الحالي لا يدعم البصمة مباشرة. افتح التطبيق المثبت أو استخدم متصفحاً يدعم التحقق الحيوي.'
                     : 'اربط بصمة الإصبع (أو بصمة الوجه في هاتفك) للتحقق الفوري بنقرة واحدة عند فتح التطبيق أو تعديل وحذف بيانات العملاء.'}
                 </p>
                 <button

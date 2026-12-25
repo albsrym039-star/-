@@ -1,3 +1,9 @@
+import { Capacitor } from '@capacitor/core';
+import {
+  BiometryType,
+  NativeBiometric,
+} from '@capgo/capacitor-native-biometric';
+
 export type SecurityMethod = 'password' | 'fingerprint' | 'both';
 export type SecurityAction = 'app_open' | 'edit_contact' | 'delete_contact' | 'manage_security';
 
@@ -17,6 +23,7 @@ export interface SecurityConfig {
 type SecurityStoreMap = Record<string, SecurityConfig>;
 
 const SECURITY_STORAGE_KEY = 'smart_debt_security_v1';
+const NATIVE_BIOMETRIC_CREDENTIAL_ID = 'native-android-biometric-v1';
 
 export function createDefaultSecurityConfig(): SecurityConfig {
   return {
@@ -264,6 +271,11 @@ function randomChallenge(): Uint8Array<ArrayBuffer> {
 
 export async function isBiometricSupported(): Promise<boolean> {
   try {
+    if (Capacitor.isNativePlatform()) {
+      const result = await NativeBiometric.isAvailable({ useFallback: false });
+      return result.strongBiometryIsAvailable;
+    }
+
     if (
       typeof window === 'undefined' ||
       !window.isSecureContext ||
@@ -291,6 +303,25 @@ export async function registerBiometricCredential(
       error:
         'بصمة الإصبع غير مدعومة على هذا الجهاز أو المتصفح حالياً. يمكنك استخدام كلمة مرور الحماية بدلاً منها.',
     };
+  }
+
+  if (Capacitor.isNativePlatform()) {
+    try {
+      await NativeBiometric.verifyIdentity({
+        title: 'تفعيل بصمة الإصبع',
+        reason: `تأكيد ربط البصمة بحساب ${userLabel.trim() || 'التاجر'}`,
+        negativeButtonText: 'إلغاء',
+        useFallback: false,
+        allowedBiometryTypes: [BiometryType.FINGERPRINT],
+      });
+      return {
+        ok: true,
+        credentialId: NATIVE_BIOMETRIC_CREDENTIAL_ID,
+        label: `بصمة الجهاز (${new Date().toLocaleDateString('ar-IQ')})`,
+      };
+    } catch {
+      return { ok: false, error: 'تعذّر تفعيل البصمة أو تم إلغاء التحقق.' };
+    }
   }
 
   try {
@@ -347,6 +378,21 @@ export async function registerBiometricCredential(
 export async function verifyBiometricCredential(
   credentialId: string,
 ): Promise<{ ok: boolean; error?: string }> {
+  if (Capacitor.isNativePlatform()) {
+    try {
+      await NativeBiometric.verifyIdentity({
+        title: 'التحقق ببصمة الإصبع',
+        reason: 'تحقق من هويتك للمتابعة',
+        negativeButtonText: 'إلغاء',
+        useFallback: false,
+        allowedBiometryTypes: [BiometryType.FINGERPRINT],
+      });
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'تعذّر التحقق ببصمة الإصبع أو تم إلغاء العملية.' };
+    }
+  }
+
   const supported = await isBiometricSupported();
   if (!supported) {
     return {
