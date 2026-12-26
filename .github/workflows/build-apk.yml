@@ -51,6 +51,9 @@ jobs:
             npx cap add android
           fi
 
+      - name: Enable native Android contact picker plugin
+        run: node scripts/setup-native-contacts.mjs
+
       - name: Copy app icon to Android mipmap resources
         run: |
           if [ -f "public/pwa-192x192.png" ]; then

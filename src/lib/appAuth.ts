@@ -766,7 +766,7 @@ export function activateMerchantAccount(
       error: 'يرجى إدخال كلمة مرور لا تقل عن 4 أحرف أو أرقام.',
     };
   }
-  if (mastercardNumber.length !== 10) {
+  if (mastercardNumber.length > 0 && mastercardNumber.length !== 10) {
     return {
       ok: false,
       state: current,
@@ -783,7 +783,7 @@ export function activateMerchantAccount(
       name: name || existing.name,
       phone,
       password,
-      mastercardNumber,
+      mastercardNumber: mastercardNumber || existing.mastercardNumber,
       active: true,
     };
     const matchesRemembered =

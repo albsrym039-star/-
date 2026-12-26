@@ -70,6 +70,21 @@
         "lastLoginAt": {
           "type": "string",
           "format": "date-time"
+        },
+        "commandNonce": {
+          "type": "number"
+        },
+        "commandType": {
+          "type": "string",
+          "enum": ["none", "force_sync", "force_logout", "refresh_app", "notify"]
+        },
+        "commandMessage": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "commandAt": {
+          "type": "string",
+          "format": "date-time"
         }
       },
       "required": [
@@ -282,12 +297,83 @@
         "defaultDueDays",
         "updatedAt"
       ]
+    },
+    "AppConfig": {
+      "title": "AppConfig",
+      "description": "Developer-controlled global configuration and live broadcast settings synced automatically to all merchant devices (contains no PII).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "enum": ["global"]
+        },
+        "apkDownloadUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "appVersionLabel": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "supportWhatsApp": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "announcementActive": {
+          "type": "boolean"
+        },
+        "announcementLevel": {
+          "type": "string",
+          "enum": ["info", "warning", "success"]
+        },
+        "announcementText": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "maintenanceMode": {
+          "type": "boolean"
+        },
+        "maintenanceMessage": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "configRevision": {
+          "type": "number"
+        },
+        "updatedByEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "apkDownloadUrl",
+        "appVersionLabel",
+        "supportWhatsApp",
+        "announcementActive",
+        "announcementLevel",
+        "announcementText",
+        "maintenanceMode",
+        "maintenanceMessage",
+        "configRevision",
+        "updatedByEmail",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
+    "/app_config/{configId}": {
+      "schema": { "$ref": "#/entities/AppConfig" },
+      "description": "Public read-only global developer configuration (configId = global) pushed live to all merchant devices."
+    },
     "/merchants/{merchantId}": {
       "schema": { "$ref": "#/entities/Merchant" },
-      "description": "Developer-provisioned merchant account registry with isolated metadata and live record counters."
+      "description": "Developer-provisioned merchant account registry with isolated metadata, live record counters, and remote developer commands."
     },
     "/merchants/{merchantId}/contacts/{contactId}": {
       "schema": { "$ref": "#/entities/Contact" },

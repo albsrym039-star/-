@@ -64,7 +64,8 @@ service cloud.firestore {
           'id', 'authUid', 'name', 'phone', 'normalizedPhone', 'mastercardNumber',
           'activationCode', 'active', 'createdByEmail',
           'contactsCount', 'transactionsCount', 'createdAt', 'updatedAt',
-          'lastSyncedAt', 'lastLoginAt'
+          'lastSyncedAt', 'lastLoginAt',
+          'commandNonce', 'commandType', 'commandMessage', 'commandAt'
         ])
         && data.id == merchantId
         && isValidId(data.id)
@@ -81,7 +82,40 @@ service cloud.firestore {
         && data.createdAt is timestamp
         && data.updatedAt is timestamp
         && (!('lastSyncedAt' in data) || data.lastSyncedAt is timestamp)
-        && (!('lastLoginAt' in data) || data.lastLoginAt is timestamp);
+        && (!('lastLoginAt' in data) || data.lastLoginAt is timestamp)
+        && (!('commandNonce' in data) || (data.commandNonce is number && data.commandNonce >= 0 && data.commandNonce <= 1000000000000000))
+        && (!('commandType' in data) || data.commandType in ['none', 'force_sync', 'force_logout', 'refresh_app', 'notify'])
+        && isOptionalString(data, 'commandMessage', 400)
+        && (!('commandAt' in data) || data.commandAt is timestamp);
+    }
+
+    function isValidAppConfig(data, configId) {
+      return configId == 'global'
+        && data.keys().hasAll([
+          'id', 'apkDownloadUrl', 'appVersionLabel', 'supportWhatsApp',
+          'announcementActive', 'announcementLevel', 'announcementText',
+          'maintenanceMode', 'maintenanceMessage', 'configRevision',
+          'updatedByEmail', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'apkDownloadUrl', 'appVersionLabel', 'supportWhatsApp',
+          'announcementActive', 'announcementLevel', 'announcementText',
+          'maintenanceMode', 'maintenanceMessage', 'configRevision',
+          'updatedByEmail', 'updatedAt'
+        ])
+        && data.id == 'global'
+        && data.apkDownloadUrl is string && data.apkDownloadUrl.size() <= 500
+        && (data.apkDownloadUrl.size() == 0 || data.apkDownloadUrl.matches('^https?://.+'))
+        && data.appVersionLabel is string && data.appVersionLabel.size() <= 40
+        && data.supportWhatsApp is string && data.supportWhatsApp.size() <= 32
+        && data.announcementActive is bool
+        && data.announcementLevel in ['info', 'warning', 'success']
+        && data.announcementText is string && data.announcementText.size() <= 500
+        && data.maintenanceMode is bool
+        && data.maintenanceMessage is string && data.maintenanceMessage.size() <= 400
+        && data.configRevision is number && data.configRevision >= 0 && data.configRevision <= 1000000000
+        && data.updatedByEmail is string && data.updatedByEmail.size() <= 200
+        && data.updatedAt is timestamp;
     }
 
     function isValidContact(data, merchantId, contactId) {
@@ -186,6 +220,28 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    // ---------- /app_config/{configId} ----------
+    match /app_config/{configId} {
+      // Public read-only app configuration (no PII) so merchants receive updates immediately when online
+      allow get: if configId == 'global';
+      allow list: if false;
+
+      allow create: if isDeveloper()
+        && configId == 'global'
+        && isValidAppConfig(incoming(), configId)
+        && incoming().updatedByEmail == request.auth.token.email
+        && incoming().updatedAt == request.time;
+
+      allow update: if isDeveloper()
+        && configId == 'global'
+        && isValidAppConfig(incoming(), configId)
+        && incoming().id == existing().id
+        && incoming().updatedByEmail == request.auth.token.email
+        && incoming().updatedAt == request.time;
+
+      allow delete: if false;
+    }
+
     // ---------- /merchants/{merchantId} ----------
     match /merchants/{merchantId} {
       allow get: if isValidId(merchantId)
@@ -204,7 +260,7 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
-      // Tiered updates: Developer manages full profile; active merchant owner updates sync counters & timestamps only
+      // Tiered updates: Developer manages full profile & remote commands; active merchant owner updates sync counters & timestamps only
       allow update: if isSignedIn()
         && isValidId(merchantId)
         && isValidMerchant(incoming(), merchantId)
@@ -216,7 +272,8 @@ service cloud.firestore {
           (isDeveloper() && incoming().diff(existing()).affectedKeys().hasOnly([
             'authUid', 'name', 'phone', 'normalizedPhone', 'mastercardNumber',
             'activationCode', 'active', 'contactsCount', 'transactionsCount',
-            'updatedAt', 'lastSyncedAt'
+            'updatedAt', 'lastSyncedAt',
+            'commandNonce', 'commandType', 'commandMessage', 'commandAt'
           ]))
           ||
           (existing().authUid == request.auth.uid

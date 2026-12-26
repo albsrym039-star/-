@@ -4,6 +4,7 @@ import {
   LayoutGrid,
   List,
   Loader2,
+  Lock,
   MessageSquare,
   Plus,
   Search,
@@ -29,6 +30,8 @@ interface ContactsViewProps {
   initialFilter?: BalanceFilter;
   isExportingZip?: boolean;
   lastZipUpdatedAt?: string | null;
+  isDemoMode?: boolean;
+  demoContactLimit?: number;
   onExportClientsZip: () => void;
   onAddContact: () => void;
   onOpenContact: (contactId: string) => void;
@@ -42,6 +45,8 @@ export function ContactsView({
   initialFilter = 'all',
   isExportingZip = false,
   lastZipUpdatedAt = null,
+  isDemoMode = false,
+  demoContactLimit = 2,
   onExportClientsZip,
   onAddContact,
   onOpenContact,
@@ -128,7 +133,9 @@ export function ContactsView({
             title="تنزيل وتحديث ملف مضغوط ZIP يحتوي على ملف PDF منفصل لكل عميل"
             className="btn-press inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-gold-500/45 bg-gold-500/10 hover:bg-gold-500/20 text-gold-800 dark:text-gold-300 text-sm font-semibold whitespace-nowrap disabled:opacity-60"
           >
-            {isExportingZip ? (
+            {isDemoMode ? (
+              <Lock className="w-4 h-4" />
+            ) : isExportingZip ? (
               <Loader2 className="w-4 h-4 animate-spin" />
             ) : (
               <FolderArchive className="w-4 h-4" />
@@ -140,8 +147,14 @@ export function ContactsView({
             onClick={onAddContact}
             className="btn-press inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-gold-500 hover:bg-gold-400 text-navy-950 font-semibold text-sm whitespace-nowrap"
           >
-            <UserPlus className="w-4 h-4" />
-            إضافة حساب
+            {isDemoMode && summaries.length >= demoContactLimit ? (
+              <Lock className="w-4 h-4" />
+            ) : (
+              <UserPlus className="w-4 h-4" />
+            )}
+            {isDemoMode
+              ? `إضافة حساب (${Math.min(summaries.length, demoContactLimit)}/${demoContactLimit})`
+              : 'إضافة حساب'}
           </button>
         </div>
       </div>

@@ -6,6 +6,7 @@ import {
   CalendarRange,
   CheckCircle2,
   Edit3,
+  Lock,
   MessageSquare,
   Printer,
   Trash2,
@@ -33,6 +34,8 @@ interface ContactDetailViewProps {
   summary: ContactSummary;
   transactions: LedgerTransaction[];
   settings: LedgerSettings;
+  isDemoMode?: boolean;
+  onPrintStatement?: () => void;
   onBack: () => void;
   onEditContact: () => void;
   onDeleteContact: () => void;
@@ -51,6 +54,8 @@ export function ContactDetailView({
   summary,
   transactions,
   settings,
+  isDemoMode = false,
+  onPrintStatement,
   onBack,
   onEditContact,
   onDeleteContact,
@@ -132,16 +137,20 @@ export function ContactDetailView({
               onClick={onOpenReminder}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 text-xs font-medium transition-colors whitespace-nowrap"
             >
-              <MessageSquare className="w-3.5 h-3.5" />
+              {isDemoMode ? (
+                <Lock className="w-3.5 h-3.5" />
+              ) : (
+                <MessageSquare className="w-3.5 h-3.5" />
+              )}
               {summary.netBalance < 0 ? 'إشعار واتساب / SMS' : 'تذكير واتساب / SMS'}
             </button>
           )}
           <button
             type="button"
-            onClick={() => window.print()}
+            onClick={() => (onPrintStatement ? onPrintStatement() : window.print())}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#e4decf] dark:border-navy-700 bg-white dark:bg-navy-900 hover:bg-[#f7f5ef] dark:hover:bg-navy-800 text-navy-800 dark:text-[#dfd9c8] text-xs font-medium transition-colors whitespace-nowrap"
           >
-            <Printer className="w-3.5 h-3.5" />
+            {isDemoMode ? <Lock className="w-3.5 h-3.5" /> : <Printer className="w-3.5 h-3.5" />}
             طباعة كشف الحساب
           </button>
           <button

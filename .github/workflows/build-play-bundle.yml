@@ -51,6 +51,9 @@ jobs:
             npx cap add android
           fi
 
+      - name: Enable native Android contact picker plugin
+        run: node scripts/setup-native-contacts.mjs
+
       - name: Update Android versionName and versionCode
         run: |
           VERSION_NAME="${{ github.event.inputs.version_name || '1.0.0' }}"

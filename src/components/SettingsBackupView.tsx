@@ -38,6 +38,7 @@ import {
 import { LifetimeActivationCard } from './LifetimeActivationCard';
 import type { AppAuthState, DeveloperSecretPayload } from '../lib/appAuth';
 import type { HandledErrorEvent, SystemHealthReport } from '../lib/systemHealth';
+import { toAsciiDigits } from '../lib/firebase';
 
 interface SettingsBackupViewProps {
   database: LedgerDatabase;
@@ -61,7 +62,7 @@ interface SettingsBackupViewProps {
   devSession?: DeveloperSecretPayload | null;
   onDevSessionChange?: (next: DeveloperSecretPayload | null) => void;
   onAuthChange: (next: AppAuthState) => void;
-  onNotify: (type: 'success' | 'info', message: string) => void;
+  onNotify: (type: 'success' | 'info' | 'error', message: string) => void;
 }
 
 export function SettingsBackupView({
@@ -209,6 +210,12 @@ export function SettingsBackupView({
     const unifiedSent = paymentSentTemplate.trim() || DEFAULT_PAYMENT_SENT_TEMPLATE;
     const unifiedNewDebtOnYou = newDebtOnYouTemplate.trim() || DEFAULT_NEW_DEBT_ON_YOU_TEMPLATE;
 
+    const cleanMastercard = toAsciiDigits(mastercardNumber).replace(/[^\d]/g, '').slice(0, 10);
+    if (cleanMastercard && cleanMastercard.length !== 10) {
+      onNotify('error', 'رقم حساب ماستر كارد يجب أن يتكون من 10 أرقام بالضبط.');
+      return;
+    }
+
     onSaveSettings({
       ...database.settings,
       businessName: businessName.trim() || 'دفتر الديون الذكي',
@@ -218,7 +225,7 @@ export function SettingsBackupView({
       currencyCode: curr.code,
       currencySymbol: curr.symbol,
       defaultDueDays: days,
-      mastercardNumber: mastercardNumber.trim(),
+      mastercardNumber: cleanMastercard,
       reminderTemplate: unifiedNewDebt,
       smsReminderTemplate: unifiedNewDebt,
       dueReminderTemplate: unifiedDue,
@@ -781,16 +788,19 @@ export function SettingsBackupView({
               htmlFor="set-mastercard"
               className="block text-sm font-medium text-navy-800 dark:text-[#c7d1dc] mb-1.5"
             >
-              رقم الماستر كارد (يظهر في إشعارات التذكير)
+              رقم حساب ماستر كارد (10 أرقام — يظهر في إشعارات التذكير)
             </label>
             <input
               id="set-mastercard"
               type="text"
+              inputMode="numeric"
               dir="ltr"
               value={mastercardNumber}
-              onChange={(e) => setMastercardNumber(e.target.value)}
-              placeholder="مثال: 6274 0000 0000 0000"
-              maxLength={40}
+              onChange={(e) =>
+                setMastercardNumber(toAsciiDigits(e.target.value).replace(/[^\d]/g, '').slice(0, 10))
+              }
+              placeholder="10 أرقام"
+              maxLength={10}
               className="w-full px-3.5 py-2.5 rounded-lg bg-[#f7f5ef] dark:bg-navy-850 border border-[#e4decf] dark:border-navy-700 text-sm font-mono text-left text-navy-900 dark:text-[#f4f1e8] focus:outline-none focus:ring-2 focus:ring-gold-500/30 focus:border-gold-500"
             />
           </div>

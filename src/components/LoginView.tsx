@@ -6,6 +6,7 @@ import {
   Copy,
   Eye,
   EyeOff,
+  FlaskConical,
   Loader2,
   Lock,
   Mail,
@@ -42,6 +43,10 @@ import { findMerchantByAuthUid, touchMerchantLogin } from '../lib/merchantCloudD
 interface LoginViewProps {
   authState: AppAuthState;
   businessName: string;
+  supportWhatsApp?: string;
+  announcementText?: string;
+  announcementLevel?: 'info' | 'warning' | 'success';
+  appVersionLabel?: string;
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
   onAuthChange: (next: AppAuthState) => void;
@@ -51,6 +56,7 @@ interface LoginViewProps {
     merchantName?: string,
     devSession?: DeveloperSecretPayload,
   ) => void;
+  onEnterDemo?: () => void;
   onNotify: (type: 'success' | 'info', message: string) => void;
 }
 
@@ -82,17 +88,23 @@ async function copyText(text: string): Promise<boolean> {
 export function LoginView({
   authState,
   businessName,
+  supportWhatsApp,
+  announcementText,
+  announcementLevel = 'info',
+  appVersionLabel,
   theme,
   onToggleTheme,
   onAuthChange,
   onLoginSuccess,
+  onEnterDemo,
   onNotify,
 }: LoginViewProps) {
   const isFirstSetup = authState.merchants.length === 0;
   const hasSavedMerchantLogin =
     Boolean(authState.rememberedPhone) && Boolean(authState.rememberedPassword);
+  const supportDigits = (supportWhatsApp || '9647806781156').replace(/[^\d]/g, '') || '9647806781156';
   const lifetimeActivationWhatsAppUrl =
-    'https://wa.me/9647806781156?text=' +
+    `https://wa.me/${supportDigits}?text=` +
     encodeURIComponent('مرحباً، أريد تفعيل نسخة مدى الحياة للتطبيق.');
 
   const [phone, setPhone] = useState(authState.rememberedPhone || '');
@@ -419,9 +431,25 @@ export function LoginView({
                   {isFirstSetup
                     ? 'أدخل رقم الهاتف وكلمة المرور لبدء الاستخدام'
                     : businessName || 'دفتر الديون الذكي'}
+                  {appVersionLabel ? ` · v${appVersionLabel}` : ''}
                 </p>
               </div>
             </div>
+
+            {announcementText && (
+              <div
+                role="status"
+                className={`rounded-xl border px-3.5 py-2.5 text-xs font-medium leading-relaxed ${
+                  announcementLevel === 'warning'
+                    ? 'border-amber-300/80 dark:border-amber-700/60 bg-amber-50 dark:bg-amber-950/35 text-amber-900 dark:text-amber-200'
+                    : announcementLevel === 'success'
+                      ? 'border-emerald-300/80 dark:border-emerald-700/60 bg-emerald-50 dark:bg-emerald-950/35 text-emerald-900 dark:text-emerald-200'
+                      : 'border-sky-300/80 dark:border-sky-700/60 bg-sky-50 dark:bg-sky-950/35 text-sky-900 dark:text-sky-200'
+                }`}
+              >
+                {announcementText}
+              </div>
+            )}
 
             {/* Login form */}
             <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
@@ -508,8 +536,18 @@ export function LoginView({
               </button>
             </form>
 
-            {/* Developer button */}
+            {/* Demo trial & activation buttons */}
             <div className="pt-3 border-t border-[#e4decf]/80 dark:border-navy-800 space-y-2.5">
+              {onEnterDemo && (
+                <button
+                  type="button"
+                  onClick={onEnterDemo}
+                  className="btn-press w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl border border-gold-500/50 bg-gold-500/12 hover:bg-gold-500/20 text-sm font-bold text-gold-800 dark:text-gold-300 transition-colors"
+                >
+                  <FlaskConical className="w-4 h-4 shrink-0" />
+                  <span>الدخول التجريبي (تسجيل 2 عملاء مجاناً)</span>
+                </button>
+              )}
               <a
                 href={lifetimeActivationWhatsAppUrl}
                 target="_blank"

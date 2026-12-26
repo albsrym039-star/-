@@ -1,24 +1,14 @@
-import { useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
-import { BookUser, X } from 'lucide-react';
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent, type MouseEvent } from 'react';
+import { BookUser, Loader2, Upload, X } from 'lucide-react';
 import type { Contact, ContactCategory } from '../types';
 import type { ContactFormDraftFields } from '../lib/contactPickerDraft';
+import {
+  canUseNativeContactPicker,
+  parseVCardContact,
+  pickDeviceContact,
+} from '../lib/deviceContactPicker';
 import { formatAmountInput, parseAmountInput } from '../lib/amountText';
 import { AmountInput } from './AmountInput';
-
-interface ContactPickerResult {
-  name?: string[];
-  tel?: string[];
-}
-
-interface NavigatorWithContacts extends Navigator {
-  contacts?: {
-    getProperties?: () => Promise<string[]>;
-    select: (
-      properties: Array<'name' | 'tel'>,
-      options?: { multiple?: boolean },
-    ) => Promise<ContactPickerResult[]>;
-  };
-}
 
 export type InitialAccountDirection = 'for_you' | 'on_you';
 
@@ -62,7 +52,10 @@ export function ContactModal({
   const [details, setDetails] = useState('');
   const [error, setError] = useState('');
   const [pickerHint, setPickerHint] = useState('');
+  const [showVCardFallback, setShowVCardFallback] = useState(false);
+  const [isPicking, setIsPicking] = useState(false);
   const isPickingRef = useRef(false);
+  const vcardInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -81,6 +74,8 @@ export function ContactModal({
     }
     setError('');
     setPickerHint('');
+    setShowVCardFallback(false);
+    setIsPicking(false);
   }, [open, editingContact, initialDraft]);
 
   useEffect(() => {
@@ -100,77 +95,80 @@ export function ContactModal({
     if (isPickingRef.current) return;
 
     setPickerHint('');
-
-    try {
-      if (window.self !== window.top) {
-        setPickerHint(
-          'لا يمكن فتح جهات الاتصال داخل نافذة المعاينة المدمجة. افتح التطبيق في متصفح الهاتف أو أدخل الرقم يدوياً.',
-        );
-        return;
-      }
-    } catch {
-      setPickerHint('يرجى إدخال الرقم يدوياً أو فتح التطبيق مباشرة من متصفح الهاتف.');
-      return;
-    }
-
-    const contactsApi = (navigator as NavigatorWithContacts).contacts;
-    if (!contactsApi || typeof contactsApi.select !== 'function') {
-      setPickerHint('المتصفح الحالي لا يدعم فتح جهات الاتصال مباشرة؛ يمكنك كتابة الرقم أو لصقه يدوياً.');
-      return;
-    }
-
+    setShowVCardFallback(false);
     isPickingRef.current = true;
-    // Save current form & app state before Android switches to the external Contacts Activity
-    // so if the OS reloads the WebView/tab, the app resumes right here without restarting.
-    onBeforePickContact?.({ name, phone, amount, direction, details });
+    setIsPicking(true);
+
+    // Save current form & app state before Android switches to an external Contacts Activity
+    // (skip draft churn only if native Capacitor callback stays in-process)
+    if (!canUseNativeContactPicker()) {
+      onBeforePickContact?.({ name, phone, amount, direction, details });
+    }
 
     try {
-      let requestedProps: Array<'name' | 'tel'> = ['name', 'tel'];
-      if (typeof contactsApi.getProperties === 'function') {
-        try {
-          const supported = await contactsApi.getProperties();
-          const filtered = requestedProps.filter((p) => supported.includes(p));
-          if (filtered.length > 0) {
-            requestedProps = filtered;
-          }
-        } catch {
-          // fall back to ['name', 'tel']
+      const outcome = await pickDeviceContact();
+      if (outcome.status === 'cancelled') {
+        return;
+      }
+
+      if (outcome.status === 'picked') {
+        if (outcome.phone) {
+          setPhone(outcome.phone);
         }
-      }
-
-      if (!requestedProps.includes('tel')) {
-        setPickerHint('الجهاز الحالي لا يسمح بقراءة أرقام الهاتف من جهات الاتصال؛ يرجى إدخال الرقم يدوياً.');
+        if (outcome.name && !name.trim()) {
+          setName(outcome.name);
+          if (error) setError('');
+        }
         return;
       }
 
-      const selected = await contactsApi.select(requestedProps, { multiple: false });
-      const entry = selected?.[0];
-      if (!entry) return;
-
-      const rawTel = entry.tel?.find((t) => typeof t === 'string' && t.trim().length > 0) ?? '';
-      if (rawTel) {
-        const trimmedTel = rawTel.trim();
-        const hasPlus = trimmedTel.startsWith('+');
-        const digits = trimmedTel.replace(/\D/g, '');
-        const cleaned = (hasPlus ? `+${digits}` : digits).slice(0, 32);
-        setPhone(cleaned || trimmedTel.slice(0, 32));
-      } else {
-        setPickerHint('جهة الاتصال المحددة لا تحتوي على رقم هاتف.');
-      }
-
-      const rawName = entry.name?.find((n) => typeof n === 'string' && n.trim().length > 0) ?? '';
-      if (rawName && !name.trim()) {
-        setName(rawName.trim().slice(0, 120));
-        if (error) setError('');
-      }
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
+      if (outcome.status === 'empty_phone') {
+        if (outcome.name && !name.trim()) {
+          setName(outcome.name);
+          if (error) setError('');
+        }
+        setPickerHint(outcome.message ?? 'جهة الاتصال المحددة لا تحتوي على رقم هاتف.');
         return;
       }
-      setPickerHint('تعذر الوصول إلى جهات الاتصال في هذا المتصفح أو النافذة؛ يمكنك إدخال الرقم يدوياً.');
+
+      setPickerHint(
+        outcome.message ?? 'تعذر الوصول إلى جهات الاتصال في هذا المتصفح؛ يمكنك استيراد ملف (.vcf) أو إدخال الرقم يدوياً.',
+      );
+      setShowVCardFallback(true);
     } finally {
       isPickingRef.current = false;
+      setIsPicking(false);
       onAfterPickContact?.();
+    }
+  };
+
+  const handleVCardFileSelected = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    try {
+      const content = await file.text();
+      const parsed = parseVCardContact(content);
+      if (!parsed) {
+        setPickerHint('لم يتم العثور على اسم أو رقم هاتف صالح داخل ملف جهة الاتصال.');
+        return;
+      }
+      if (parsed.phone) {
+        setPhone(parsed.phone);
+      }
+      if (parsed.name && !name.trim()) {
+        setName(parsed.name);
+        if (error) setError('');
+      }
+      if (!parsed.phone) {
+        setPickerHint('تم استيراد الاسم، لكن بطاقة جهة الاتصال لا تحتوي على رقم هاتف.');
+      } else {
+        setPickerHint('');
+        setShowVCardFallback(false);
+      }
+    } catch {
+      setPickerHint('تعذر قراءة ملف جهة الاتصال (.vcf). يرجى إدخال الرقم يدوياً.');
     }
   };
 
@@ -295,18 +293,44 @@ export function ContactModal({
               />
               <button
                 type="button"
+                disabled={isPicking}
                 onClick={(e) => void handlePickContact(e)}
                 aria-label="اختيار من جهات الاتصال"
                 title="اختيار من جهات الاتصال"
-                className="shrink-0 w-[42px] h-[42px] flex items-center justify-center rounded-lg border border-gold-500/40 bg-gold-500/10 hover:bg-gold-500/20 text-gold-600 dark:text-gold-400 transition-colors cursor-pointer"
+                className="shrink-0 w-[42px] h-[42px] flex items-center justify-center rounded-lg border border-gold-500/40 bg-gold-500/10 hover:bg-gold-500/20 text-gold-600 dark:text-gold-400 transition-colors cursor-pointer disabled:opacity-60"
               >
-                <BookUser className="w-5 h-5" />
+                {isPicking ? (
+                  <Loader2 className="w-5 h-5 animate-spin" />
+                ) : (
+                  <BookUser className="w-5 h-5" />
+                )}
               </button>
+              <input
+                ref={vcardInputRef}
+                type="file"
+                accept=".vcf,text/vcard,text/x-vcard"
+                onChange={(e) => void handleVCardFileSelected(e)}
+                className="hidden"
+                aria-hidden="true"
+                tabIndex={-1}
+              />
             </div>
             {pickerHint && (
-              <p className="mt-1.5 text-xs text-amber-700 dark:text-amber-300 leading-relaxed">
-                {pickerHint}
-              </p>
+              <div className="mt-2 rounded-lg border border-amber-300/70 dark:border-amber-700/60 bg-amber-50/80 dark:bg-amber-950/30 px-3 py-2 space-y-2">
+                <p className="text-xs text-amber-800 dark:text-amber-300 leading-relaxed">
+                  {pickerHint}
+                </p>
+                {showVCardFallback && (
+                  <button
+                    type="button"
+                    onClick={() => vcardInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-gold-500/40 bg-white dark:bg-navy-900 hover:bg-gold-500/10 text-[11px] font-semibold text-navy-900 dark:text-gold-300 transition-colors"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    استيراد بطاقة جهة اتصال (.vcf)
+                  </button>
+                )}
+              </div>
             )}
           </div>
 

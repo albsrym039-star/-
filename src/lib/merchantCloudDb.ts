@@ -5,6 +5,7 @@ import {
   getDoc,
   getDocs,
   limit,
+  onSnapshot,
   query,
   serverTimestamp,
   setDoc,
@@ -120,6 +121,30 @@ export function formatCloudErrorMessage(error: unknown, fallback: string): strin
   return raw || fallback;
 }
 
+export type MerchantCommandType =
+  | 'none'
+  | 'force_sync'
+  | 'force_logout'
+  | 'refresh_app'
+  | 'notify';
+
+export type AnnouncementLevel = 'info' | 'warning' | 'success';
+
+export interface AppGlobalConfig {
+  id: 'global';
+  apkDownloadUrl: string;
+  appVersionLabel: string;
+  supportWhatsApp: string;
+  announcementActive: boolean;
+  announcementLevel: AnnouncementLevel;
+  announcementText: string;
+  maintenanceMode: boolean;
+  maintenanceMessage: string;
+  configRevision: number;
+  updatedByEmail: string;
+  updatedAt: string | null;
+}
+
 export interface MerchantCloudRecord {
   id: string;
   authUid?: string;
@@ -136,6 +161,10 @@ export interface MerchantCloudRecord {
   updatedAt: string;
   lastSyncedAt: string | null;
   lastLoginAt: string | null;
+  commandNonce?: number;
+  commandType?: MerchantCommandType;
+  commandMessage?: string;
+  commandAt?: string | null;
 }
 
 const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
@@ -189,7 +218,16 @@ function assertValidDocId(id: string): string {
   return cleaned;
 }
 
+const VALID_COMMAND_TYPES = new Set<MerchantCommandType>([
+  'none',
+  'force_sync',
+  'force_logout',
+  'refresh_app',
+  'notify',
+]);
+
 function mapMerchantDoc(data: DocumentData): MerchantCloudRecord {
+  const rawCmd = data.commandType as MerchantCommandType | undefined;
   return {
     id: String(data.id ?? ''),
     authUid: typeof data.authUid === 'string' ? data.authUid : undefined,
@@ -206,6 +244,10 @@ function mapMerchantDoc(data: DocumentData): MerchantCloudRecord {
     updatedAt: timestampToIso(data.updatedAt) ?? new Date().toISOString(),
     lastSyncedAt: timestampToIso(data.lastSyncedAt),
     lastLoginAt: timestampToIso(data.lastLoginAt),
+    commandNonce: typeof data.commandNonce === 'number' ? data.commandNonce : undefined,
+    commandType: rawCmd && VALID_COMMAND_TYPES.has(rawCmd) ? rawCmd : undefined,
+    commandMessage: typeof data.commandMessage === 'string' ? data.commandMessage : undefined,
+    commandAt: timestampToIso(data.commandAt),
   };
 }
 
@@ -820,3 +862,246 @@ export function mergeCloudLedgerIntoLocal(
     changed: true,
   };
 }
+
+// ---------- Global Developer Broadcast Config & Live Merchant Commands ----------
+
+const GLOBAL_APP_CONFIG_CACHE_KEY = 'smart_debt_global_config_v1';
+const DEFAULT_SUPPORT_WHATSAPP = '9647806781156';
+const DEFAULT_APK_URL =
+  'https://github.com/albsrym039-star/-/releases/download/latest/smart-debt-ledger.apk';
+
+export const DEFAULT_GLOBAL_APP_CONFIG: AppGlobalConfig = {
+  id: 'global',
+  apkDownloadUrl: DEFAULT_APK_URL,
+  appVersionLabel: '1.0.0',
+  supportWhatsApp: DEFAULT_SUPPORT_WHATSAPP,
+  announcementActive: false,
+  announcementLevel: 'info',
+  announcementText: '',
+  maintenanceMode: false,
+  maintenanceMessage: 'يتم حالياً إجراء تحديث سريع للنظام من قبل المطور. يرجى المحاولة بعد قليل.',
+  configRevision: 0,
+  updatedByEmail: '',
+  updatedAt: null,
+};
+
+function sanitizeHttpUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim().slice(0, 500);
+  if (!trimmed) return '';
+  return /^https?:\/\/.+/.test(trimmed) ? trimmed : '';
+}
+
+function mapAppConfigDoc(data: DocumentData): AppGlobalConfig {
+  const level: AnnouncementLevel =
+    data.announcementLevel === 'warning' || data.announcementLevel === 'success'
+      ? data.announcementLevel
+      : 'info';
+  return {
+    id: 'global',
+    apkDownloadUrl: sanitizeHttpUrl(data.apkDownloadUrl),
+    appVersionLabel: safeString(data.appVersionLabel, 40, DEFAULT_GLOBAL_APP_CONFIG.appVersionLabel),
+    supportWhatsApp: safeString(data.supportWhatsApp, 32, DEFAULT_SUPPORT_WHATSAPP),
+    announcementActive: Boolean(data.announcementActive),
+    announcementLevel: level,
+    announcementText: safeString(data.announcementText, 500),
+    maintenanceMode: Boolean(data.maintenanceMode),
+    maintenanceMessage: safeString(
+      data.maintenanceMessage,
+      400,
+      DEFAULT_GLOBAL_APP_CONFIG.maintenanceMessage,
+    ),
+    configRevision: Math.round(safeNumber(data.configRevision, 0, 1_000_000_000, 0)),
+    updatedByEmail: safeString(data.updatedByEmail, 200),
+    updatedAt: timestampToIso(data.updatedAt),
+  };
+}
+
+export function loadCachedGlobalAppConfig(): AppGlobalConfig {
+  try {
+    const raw = window.localStorage.getItem(GLOBAL_APP_CONFIG_CACHE_KEY);
+    if (!raw) return DEFAULT_GLOBAL_APP_CONFIG;
+    const parsed = JSON.parse(raw) as DocumentData;
+    return mapAppConfigDoc(parsed);
+  } catch {
+    return DEFAULT_GLOBAL_APP_CONFIG;
+  }
+}
+
+export function saveCachedGlobalAppConfig(config: AppGlobalConfig): void {
+  try {
+    window.localStorage.setItem(GLOBAL_APP_CONFIG_CACHE_KEY, JSON.stringify(config));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export async function loadGlobalAppConfig(): Promise<AppGlobalConfig | null> {
+  const path = 'app_config/global';
+  try {
+    const snap = await getDoc(doc(db, 'app_config', 'global'));
+    if (!snap.exists()) return null;
+    const mapped = mapAppConfigDoc(snap.data());
+    saveCachedGlobalAppConfig(mapped);
+    return mapped;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path, db);
+  }
+}
+
+export async function publishGlobalAppConfig(
+  patch: Partial<
+    Pick<
+      AppGlobalConfig,
+      | 'apkDownloadUrl'
+      | 'appVersionLabel'
+      | 'supportWhatsApp'
+      | 'announcementActive'
+      | 'announcementLevel'
+      | 'announcementText'
+      | 'maintenanceMode'
+      | 'maintenanceMessage'
+    >
+  >,
+  developerEmail: string,
+): Promise<AppGlobalConfig> {
+  const path = 'app_config/global';
+  try {
+    const ref = doc(db, 'app_config', 'global');
+    const existingSnap = await getDoc(ref);
+    const current = existingSnap.exists()
+      ? mapAppConfigDoc(existingSnap.data())
+      : loadCachedGlobalAppConfig();
+
+    const nextRevision = Math.min(1_000_000_000, current.configRevision + 1);
+    const merged: AppGlobalConfig = {
+      id: 'global',
+      apkDownloadUrl:
+        patch.apkDownloadUrl !== undefined
+          ? sanitizeHttpUrl(patch.apkDownloadUrl)
+          : sanitizeHttpUrl(current.apkDownloadUrl),
+      appVersionLabel: safeString(
+        patch.appVersionLabel ?? current.appVersionLabel,
+        40,
+        '1.0.0',
+      ).trim() || '1.0.0',
+      supportWhatsApp: safeString(
+        patch.supportWhatsApp ?? current.supportWhatsApp,
+        32,
+        DEFAULT_SUPPORT_WHATSAPP,
+      ).trim(),
+      announcementActive:
+        patch.announcementActive !== undefined
+          ? Boolean(patch.announcementActive)
+          : current.announcementActive,
+      announcementLevel: patch.announcementLevel ?? current.announcementLevel,
+      announcementText: safeString(
+        patch.announcementText ?? current.announcementText,
+        500,
+      ).trim(),
+      maintenanceMode:
+        patch.maintenanceMode !== undefined
+          ? Boolean(patch.maintenanceMode)
+          : current.maintenanceMode,
+      maintenanceMessage: safeString(
+        patch.maintenanceMessage ?? current.maintenanceMessage,
+        400,
+        DEFAULT_GLOBAL_APP_CONFIG.maintenanceMessage,
+      ).trim() || DEFAULT_GLOBAL_APP_CONFIG.maintenanceMessage,
+      configRevision: nextRevision,
+      updatedByEmail: safeString(developerEmail, 200),
+      updatedAt: new Date().toISOString(),
+    };
+
+    await setDoc(ref, {
+      id: 'global',
+      apkDownloadUrl: merged.apkDownloadUrl,
+      appVersionLabel: merged.appVersionLabel,
+      supportWhatsApp: merged.supportWhatsApp,
+      announcementActive: merged.announcementActive,
+      announcementLevel: merged.announcementLevel,
+      announcementText: merged.announcementText,
+      maintenanceMode: merged.maintenanceMode,
+      maintenanceMessage: merged.maintenanceMessage,
+      configRevision: merged.configRevision,
+      updatedByEmail: merged.updatedByEmail,
+      updatedAt: serverTimestamp(),
+    });
+
+    saveCachedGlobalAppConfig(merged);
+    return merged;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path, db);
+  }
+}
+
+export function subscribeToGlobalAppConfig(
+  activeDb: Firestore,
+  onChange: (config: AppGlobalConfig) => void,
+  onError?: (error: unknown) => void,
+): () => void {
+  const path = 'app_config/global';
+  return onSnapshot(
+    doc(activeDb, 'app_config', 'global'),
+    (snap) => {
+      if (!snap.exists()) return;
+      const mapped = mapAppConfigDoc(snap.data());
+      saveCachedGlobalAppConfig(mapped);
+      onChange(mapped);
+    },
+    (error) => {
+      if (onError) {
+        onError(error);
+      } else {
+        console.warn('Global app_config listener warning:', path, error);
+      }
+    },
+  );
+}
+
+export async function sendMerchantCommand(
+  merchantId: string,
+  commandType: MerchantCommandType,
+  commandMessage = '',
+): Promise<number> {
+  const id = assertValidDocId(merchantId);
+  const path = `merchants/${id}`;
+  const nonce = Date.now();
+  try {
+    await updateDoc(doc(db, 'merchants', id), {
+      commandNonce: nonce,
+      commandType,
+      commandMessage: safeString(commandMessage.trim(), 400),
+      commandAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return nonce;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path, db);
+  }
+}
+
+export function subscribeToMerchantProfile(
+  merchantId: string,
+  activeDb: Firestore,
+  onChange: (record: MerchantCloudRecord) => void,
+  onError?: (error: unknown) => void,
+): () => void {
+  const id = assertValidDocId(merchantId);
+  const path = `merchants/${id}`;
+  return onSnapshot(
+    doc(activeDb, 'merchants', id),
+    (snap) => {
+      if (!snap.exists()) return;
+      onChange(mapMerchantDoc(snap.data()));
+    },
+    (error) => {
+      if (onError) {
+        onError(error);
+      } else {
+        console.warn('Merchant live listener warning:', path, error);
+      }
+    },
+  );
+}
+

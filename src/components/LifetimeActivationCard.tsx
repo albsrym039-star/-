@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
+  Bell,
   Briefcase,
   Check,
   CheckCircle2,
   Copy,
-  CreditCard,
   Database,
   Download,
   Eye,
@@ -13,6 +13,8 @@ import {
   Globe,
   Loader2,
   Lock,
+  LogOut,
+  Megaphone,
   MessageCircle,
   PauseCircle,
   Phone,
@@ -21,11 +23,13 @@ import {
   QrCode,
   RefreshCw,
   Search,
+  Send,
   ShieldCheck,
   Trash2,
   User,
   UserPlus,
   Users,
+  Wrench,
 } from 'lucide-react';
 import {
   activateMerchantAccount,
@@ -37,7 +41,6 @@ import {
   hasDeveloperAuth,
   mergeCloudMerchantsIntoAuthState,
   regenerateMerchantCode,
-  sanitizeMastercardNumber,
   toggleMerchantAccountActive,
   toggleWhatsAppChannel,
   unlockDeveloperSessionByPassword,
@@ -57,9 +60,15 @@ import {
   deleteMerchantFromFirestore,
   formatCloudErrorMessage,
   listMerchantsFromFirestore,
+  loadCachedGlobalAppConfig,
+  loadGlobalAppConfig,
   provisionMerchantInFirestore,
+  publishGlobalAppConfig,
+  sendMerchantCommand,
   setMerchantActiveInFirestore,
   updateMerchantCodeInFirestore,
+  type AnnouncementLevel,
+  type MerchantCommandType,
 } from '../lib/merchantCloudDb';
 import { WhatsAppChannelButtons } from './WhatsAppChannelButtons';
 import { QrCodeModal } from './QrCodeModal';
@@ -116,7 +125,6 @@ export function LifetimeActivationCard({
   const [merchantName, setMerchantName] = useState('');
   const [merchantPhone, setMerchantPhone] = useState('');
   const [merchantPassword, setMerchantPassword] = useState('');
-  const [merchantMastercard, setMerchantMastercard] = useState('');
   const [showMerchantPassword, setShowMerchantPassword] = useState(false);
   const [merchantError, setMerchantError] = useState<string | null>(null);
   const [merchantCloudNotice, setMerchantCloudNotice] = useState<string | null>(null);
@@ -151,7 +159,51 @@ export function LifetimeActivationCard({
   const [devUnlockPwd, setDevUnlockPwd] = useState('');
   const [devUnlockError, setDevUnlockError] = useState<string | null>(null);
   const [isUnlockingDev, setIsUnlockingDev] = useState(false);
+
+  // Global live developer broadcast & app control state
+  const cachedGlobal = useMemo(() => loadCachedGlobalAppConfig(), []);
+  const [appVersionInput, setAppVersionInput] = useState(cachedGlobal.appVersionLabel);
+  const [supportWhatsAppInput, setSupportWhatsAppInput] = useState(cachedGlobal.supportWhatsApp);
+  const [announcementActive, setAnnouncementActive] = useState(cachedGlobal.announcementActive);
+  const [announcementLevel, setAnnouncementLevel] = useState<AnnouncementLevel>(
+    cachedGlobal.announcementLevel,
+  );
+  const [announcementText, setAnnouncementText] = useState(cachedGlobal.announcementText);
+  const [maintenanceMode, setMaintenanceMode] = useState(cachedGlobal.maintenanceMode);
+  const [maintenanceMessage, setMaintenanceMessage] = useState(cachedGlobal.maintenanceMessage);
+  const [publishedRevision, setPublishedRevision] = useState(cachedGlobal.configRevision);
+  const [isPublishingGlobal, setIsPublishingGlobal] = useState(false);
+  const [globalNotice, setGlobalNotice] = useState<string | null>(null);
+
+  // Per-merchant remote command state
+  const [commandBusyKey, setCommandBusyKey] = useState<string | null>(null);
+  const [notifyDraftByMerchant, setNotifyDraftByMerchant] = useState<Record<string, string>>({});
+  const [openNotifyMerchantId, setOpenNotifyMerchantId] = useState<string | null>(null);
+
   const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const user = getCurrentDeveloperUser();
+    if (!user) return;
+    void loadGlobalAppConfig()
+      .then((remote) => {
+        if (!remote) return;
+        setAppVersionInput(remote.appVersionLabel);
+        setSupportWhatsAppInput(remote.supportWhatsApp);
+        setAnnouncementActive(remote.announcementActive);
+        setAnnouncementLevel(remote.announcementLevel);
+        setAnnouncementText(remote.announcementText);
+        setMaintenanceMode(remote.maintenanceMode);
+        setMaintenanceMessage(remote.maintenanceMessage);
+        setPublishedRevision(remote.configRevision);
+        if (remote.apkDownloadUrl) {
+          setApkUrlInput(remote.apkDownloadUrl);
+        }
+      })
+      .catch(() => {
+        // Use cached defaults if offline or not yet published
+      });
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -262,7 +314,6 @@ export function LifetimeActivationCard({
       merchantName,
       merchantPhone,
       submittedPassword,
-      merchantMastercard,
     );
     if (!result.ok || !result.merchant) {
       setMerchantError(result.error ?? 'تعذر تفعيل حساب التاجر.');
@@ -337,7 +388,6 @@ export function LifetimeActivationCard({
     setMerchantName('');
     setMerchantPhone('');
     setMerchantPassword('');
-    setMerchantMastercard('');
     setShowMerchantPassword(false);
   };
 
@@ -474,7 +524,86 @@ export function LifetimeActivationCard({
     onNotify('info', 'تم حذف قناة الواتساب الإضافية.');
   };
 
-  const handleSaveApkUrl = (e: FormEvent) => {
+  const handlePublishGlobalUpdate = async (e?: FormEvent) => {
+    if (e) e.preventDefault();
+    if (isPublishingGlobal) return;
+    setGlobalNotice(null);
+    const currentDev = getCurrentDeveloperUser();
+    if (!currentDev || !currentDev.emailVerified) {
+      setGlobalNotice(
+        'يرجى تسجيل الدخول بحساب المطور وتوثيق البريد الإلكتروني لنشر التحديثات مباشرة للتجار.',
+      );
+      return;
+    }
+    setIsPublishingGlobal(true);
+    try {
+      const published = await publishGlobalAppConfig(
+        {
+          apkDownloadUrl: authState.apkDownloadUrl || apkUrlInput,
+          appVersionLabel: appVersionInput,
+          supportWhatsApp: supportWhatsAppInput,
+          announcementActive,
+          announcementLevel,
+          announcementText,
+          maintenanceMode,
+          maintenanceMessage,
+        },
+        currentDev.email || 'albsrym039@gmail.com',
+      );
+      setPublishedRevision(published.configRevision);
+      onNotify(
+        'success',
+        `تم نشر التحديث المباشر (#${published.configRevision}) — سيصل تلقائياً لجميع التجار فور اتصالهم بالإنترنت.`,
+      );
+    } catch (error) {
+      setGlobalNotice(formatCloudErrorMessage(error, 'تعذر نشر التحديثات المباشرة حالياً.'));
+    } finally {
+      setIsPublishingGlobal(false);
+    }
+  };
+
+  const handleSendMerchantCommand = async (
+    merchant: MerchantAccount,
+    commandType: MerchantCommandType,
+    customMessage = '',
+  ) => {
+    if (!merchant.cloudSynced) {
+      setMerchantCloudNotice('هذا الحساب محلي فقط — اربطه بالسحابة أولاً لإرسال الأوامر المباشرة.');
+      return;
+    }
+    const currentDev = getCurrentDeveloperUser();
+    if (!currentDev || !currentDev.emailVerified) {
+      setMerchantCloudNotice('يرجى توثيق بريد المطور أولاً لإرسال الأوامر المباشرة للتاجر.');
+      return;
+    }
+    const busyKey = `${merchant.id}:${commandType}`;
+    setCommandBusyKey(busyKey);
+    setMerchantCloudNotice(null);
+    try {
+      await sendMerchantCommand(merchant.id, commandType, customMessage);
+      if (commandType === 'notify') {
+        setNotifyDraftByMerchant((prev) => ({ ...prev, [merchant.id]: '' }));
+        setOpenNotifyMerchantId(null);
+      }
+      const labelMap: Record<MerchantCommandType, string> = {
+        none: 'مسح الأمر',
+        force_sync: 'مزامنة فورية للبيانات',
+        force_logout: 'تسجيل خروج فوري',
+        refresh_app: 'تحديث وإعادة تحميل التطبيق',
+        notify: 'رسالة تنبيه مباشرة',
+      };
+      onNotify(
+        'success',
+        `تم إرسال أمر «${labelMap[commandType]}» إلى (${merchant.name || merchant.phone}) وسيُنفذ تلقائياً عند اتصاله بالإنترنت.`,
+      );
+    } catch (error) {
+      setMerchantCloudNotice(formatCloudErrorMessage(error, 'تعذر إرسال الأمر إلى حساب التاجر.'));
+    } finally {
+      setCommandBusyKey(null);
+    }
+  };
+
+  const handleSaveApkUrl = async (e: FormEvent) => {
     e.preventDefault();
     setApkUrlError(null);
     const res = updateApkDownloadUrl(authState, apkUrlInput);
@@ -484,10 +613,28 @@ export function LifetimeActivationCard({
     }
     onAuthChange(res.state);
     setApkUrlInput(res.state.apkDownloadUrl);
+
+    const currentDev = getCurrentDeveloperUser();
+    if (currentDev && currentDev.emailVerified) {
+      try {
+        const published = await publishGlobalAppConfig(
+          { apkDownloadUrl: res.state.apkDownloadUrl },
+          currentDev.email || 'albsrym039@gmail.com',
+        );
+        setPublishedRevision(published.configRevision);
+        onNotify(
+          'success',
+          'تم حفظ رابط APK ونشره تلقائياً لجميع التجار فور اتصالهم بالإنترنت.',
+        );
+        return;
+      } catch {
+        // Local save succeeded; surface fallback notice cleanly
+      }
+    }
     onNotify(
       res.state.apkDownloadUrl ? 'success' : 'info',
       res.state.apkDownloadUrl
-        ? 'تم حفظ رابط ملف APK المباشر وربطه بزر التحميل في شاشة الدخول.'
+        ? 'تم حفظ رابط ملف APK المباشر وربطه بزر التحميل.'
         : 'تمت إزالة رابط ملف APK.',
     );
   };
@@ -595,7 +742,7 @@ export function LifetimeActivationCard({
           onSubmit={(e) => void handleActivateMerchant(e)}
           className="space-y-4 pt-3 border-t border-[#ece7da] dark:border-navy-800"
         >
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div className="space-y-1.5">
               <label
                 htmlFor="merchant-name-input"
@@ -672,45 +819,6 @@ export function LifetimeActivationCard({
               </div>
             </div>
 
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <label
-                  htmlFor="merchant-mastercard-input"
-                  className="block text-xs font-semibold text-navy-900 dark:text-[#dfe6ee]"
-                >
-                  رقم الماستر كارد (10 أرقام)
-                </label>
-                <span
-                  className={`text-[10px] font-mono tabular-nums font-semibold ${
-                    merchantMastercard.length === 10
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : 'text-slate-500 dark:text-[#8ea0b3]'
-                  }`}
-                >
-                  {merchantMastercard.length}/10
-                </span>
-              </div>
-              <div className="relative">
-                <CreditCard className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gold-600 dark:text-gold-400" />
-                <input
-                  id="merchant-mastercard-input"
-                  type="text"
-                  inputMode="numeric"
-                  dir="ltr"
-                  maxLength={10}
-                  value={merchantMastercard}
-                  onChange={(e) => {
-                    setMerchantMastercard(sanitizeMastercardNumber(e.target.value));
-                    if (merchantError) setMerchantError(null);
-                  }}
-                  placeholder="0000000000"
-                  className="w-full rounded-xl border border-[#e4decf] dark:border-navy-700 bg-[#faf8f2] dark:bg-navy-950 pr-9 pl-3 py-2.5 text-sm text-right font-mono tracking-wider text-navy-900 dark:text-[#f4f1e8] focus:outline-none focus:ring-2 focus:ring-gold-500/40 focus:border-gold-500"
-                />
-              </div>
-              <p className="text-[11px] text-slate-500 dark:text-[#8ea0b3]">
-                يُربط تلقائياً داخل كل إشعار يرسله التاجر عبر واتساب و SMS.
-              </p>
-            </div>
           </div>
 
           {merchantError && (
@@ -1121,6 +1229,99 @@ export function LifetimeActivationCard({
                         )}
                       </div>
                     </div>
+
+                    {/* Live remote commands bar for cloud-synced merchants */}
+                    {merchant.cloudSynced && (
+                      <div className="pt-2.5 border-t border-[#ece7da]/80 dark:border-navy-800/80 space-y-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[10px] font-bold text-slate-500 dark:text-[#8ea0b3] ml-1">
+                            أوامر مباشرة للتاجر:
+                          </span>
+                          <button
+                            type="button"
+                            disabled={commandBusyKey !== null}
+                            onClick={() => void handleSendMerchantCommand(merchant, 'force_sync')}
+                            className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-sky-300/70 dark:border-sky-800/60 bg-sky-50 dark:bg-sky-950/35 text-[11px] font-semibold text-sky-700 dark:text-sky-300 disabled:opacity-60"
+                          >
+                            <RefreshCw className={`w-3 h-3 ${commandBusyKey === `${merchant.id}:force_sync` ? 'animate-spin' : ''}`} />
+                            مزامنة فورية
+                          </button>
+                          <button
+                            type="button"
+                            disabled={commandBusyKey !== null}
+                            onClick={() =>
+                              setOpenNotifyMerchantId((prev) =>
+                                prev === merchant.id ? null : merchant.id,
+                              )
+                            }
+                            className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-gold-500/40 bg-gold-500/10 text-[11px] font-semibold text-gold-800 dark:text-gold-300 disabled:opacity-60"
+                          >
+                            <Bell className="w-3 h-3" />
+                            إرسال تنبيه
+                          </button>
+                          <button
+                            type="button"
+                            disabled={commandBusyKey !== null}
+                            onClick={() => void handleSendMerchantCommand(merchant, 'refresh_app')}
+                            className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-emerald-300/70 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/35 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 disabled:opacity-60"
+                          >
+                            <Download className="w-3 h-3" />
+                            تحديث الواجهة
+                          </button>
+                          <button
+                            type="button"
+                            disabled={commandBusyKey !== null}
+                            onClick={() =>
+                              void handleSendMerchantCommand(
+                                merchant,
+                                'force_logout',
+                                'تم تسجيل خروجك مؤقتاً من قبل المطور لتحديث الجلسة.',
+                              )
+                            }
+                            className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-rose-300/70 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/35 text-[11px] font-semibold text-rose-700 dark:text-rose-300 disabled:opacity-60"
+                          >
+                            <LogOut className="w-3 h-3" />
+                            خروج فوري
+                          </button>
+                        </div>
+
+                        {openNotifyMerchantId === merchant.id && (
+                          <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                            <input
+                              type="text"
+                              maxLength={400}
+                              value={notifyDraftByMerchant[merchant.id] ?? ''}
+                              onChange={(e) =>
+                                setNotifyDraftByMerchant((prev) => ({
+                                  ...prev,
+                                  [merchant.id]: e.target.value,
+                                }))
+                              }
+                              placeholder="اكتب رسالة تنبيه تظهر مباشرة داخل تطبيق هذا التاجر..."
+                              className="flex-1 rounded-lg border border-[#e4decf] dark:border-navy-700 bg-white dark:bg-navy-900 px-3 py-1.5 text-xs text-navy-900 dark:text-[#f4f1e8] focus:outline-none focus:border-gold-500"
+                            />
+                            <button
+                              type="button"
+                              disabled={
+                                commandBusyKey !== null ||
+                                !(notifyDraftByMerchant[merchant.id] ?? '').trim()
+                              }
+                              onClick={() =>
+                                void handleSendMerchantCommand(
+                                  merchant,
+                                  'notify',
+                                  notifyDraftByMerchant[merchant.id] ?? '',
+                                )
+                              }
+                              className="btn-press inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-gold-500 hover:bg-gold-400 text-navy-950 text-xs font-bold whitespace-nowrap disabled:opacity-60"
+                            >
+                              <Send className="w-3 h-3" />
+                              إرسال الآن
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -1412,6 +1613,155 @@ export function LifetimeActivationCard({
             )}
           </div>
         )}
+      </section>
+
+      {/* Live Developer Broadcast, Maintenance & Global Sync Control Center */}
+      <section className="bg-white dark:bg-navy-900 border border-sky-400/40 dark:border-sky-700/45 rounded-2xl p-6 space-y-5 shadow-sm">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-lg bg-sky-500/12 text-sky-700 dark:text-sky-300 border border-sky-500/35 flex items-center justify-center shrink-0">
+              <Megaphone className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="text-base font-bold text-navy-900 dark:text-[#f4f1e8]">
+                مركز التحديثات والأوامر المباشرة للتجار
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-[#8ea0b3] mt-0.5">
+                أي تغيير تنشره هنا ينعكس تلقائياً وفورياً على جميع حسابات التجار بمجرد اتصالهم بالإنترنت
+              </p>
+            </div>
+          </div>
+
+          <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-sky-300/70 dark:border-sky-800/60 bg-sky-50 dark:bg-sky-950/35 text-sky-800 dark:text-sky-300 whitespace-nowrap self-start sm:self-center">
+            آخر إصدار منشور: #{publishedRevision}
+          </span>
+        </div>
+
+        <form
+          onSubmit={(e) => void handlePublishGlobalUpdate(e)}
+          className="space-y-4 pt-3 border-t border-[#ece7da] dark:border-navy-800"
+        >
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="space-y-1.5">
+              <label
+                htmlFor="global-version-input"
+                className="block text-xs font-semibold text-navy-900 dark:text-[#dfe6ee]"
+              >
+                رقم إصدار التطبيق الظاهر للتجار
+              </label>
+              <input
+                id="global-version-input"
+                type="text"
+                dir="ltr"
+                maxLength={40}
+                value={appVersionInput}
+                onChange={(e) => setAppVersionInput(e.target.value)}
+                placeholder="1.0.0"
+                className="w-full rounded-xl border border-[#e4decf] dark:border-navy-700 bg-[#faf8f2] dark:bg-navy-950 px-3.5 py-2.5 text-sm text-right font-mono text-navy-900 dark:text-[#f4f1e8] focus:outline-none focus:border-sky-500"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label
+                htmlFor="global-support-wa-input"
+                className="block text-xs font-semibold text-navy-900 dark:text-[#dfe6ee]"
+              >
+                رقم واتساب الدعم والتفعيل (يُحدّث تلقائياً بشاشة الدخول)
+              </label>
+              <input
+                id="global-support-wa-input"
+                type="tel"
+                dir="ltr"
+                maxLength={32}
+                value={supportWhatsAppInput}
+                onChange={(e) => setSupportWhatsAppInput(e.target.value)}
+                placeholder="9647806781156"
+                className="w-full rounded-xl border border-[#e4decf] dark:border-navy-700 bg-[#faf8f2] dark:bg-navy-950 px-3.5 py-2.5 text-sm text-right font-mono text-navy-900 dark:text-[#f4f1e8] focus:outline-none focus:border-sky-500"
+              />
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-[#e4decf] dark:border-navy-800 bg-[#faf8f2]/70 dark:bg-navy-950/60 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="inline-flex items-center gap-2 text-xs font-bold text-navy-900 dark:text-[#f4f1e8] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={announcementActive}
+                  onChange={(e) => setAnnouncementActive(e.target.checked)}
+                  className="w-4 h-4 rounded accent-sky-600"
+                />
+                تفعيل رسالة إعلان / إشعار مباشر لجميع التجار
+              </label>
+
+              <select
+                value={announcementLevel}
+                onChange={(e) => setAnnouncementLevel(e.target.value as AnnouncementLevel)}
+                className="rounded-lg border border-[#e4decf] dark:border-navy-700 bg-white dark:bg-navy-900 px-2.5 py-1 text-xs font-semibold text-navy-900 dark:text-[#f4f1e8]"
+              >
+                <option value="info">معلومة</option>
+                <option value="success">تحديث جديد</option>
+                <option value="warning">تنبيه مهم</option>
+              </select>
+            </div>
+
+            <textarea
+              rows={2}
+              maxLength={500}
+              value={announcementText}
+              onChange={(e) => setAnnouncementText(e.target.value)}
+              placeholder="مثال: يتوفر تحديث جديد للتطبيق يحتوي على تحسينات مهمة في جهات الاتصال..."
+              className="w-full rounded-xl border border-[#e4decf] dark:border-navy-700 bg-white dark:bg-navy-900 px-3.5 py-2 text-xs text-navy-900 dark:text-[#f4f1e8] focus:outline-none focus:border-sky-500 resize-none"
+            />
+          </div>
+
+          <div className="rounded-xl border border-amber-300/60 dark:border-amber-800/50 bg-amber-50/50 dark:bg-amber-950/20 p-4 space-y-3">
+            <label className="inline-flex items-center gap-2 text-xs font-bold text-amber-900 dark:text-amber-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={maintenanceMode}
+                onChange={(e) => setMaintenanceMode(e.target.checked)}
+                className="w-4 h-4 rounded accent-amber-600"
+              />
+              <Wrench className="w-3.5 h-3.5" />
+              تفعيل وضع الصيانة المؤقت على واجهات التجار (تبقى واجهة المطور مفتوحة)
+            </label>
+
+            {maintenanceMode && (
+              <input
+                type="text"
+                maxLength={400}
+                value={maintenanceMessage}
+                onChange={(e) => setMaintenanceMessage(e.target.value)}
+                placeholder="رسالة الصيانة التي تظهر للتجار..."
+                className="w-full rounded-xl border border-amber-300/80 dark:border-amber-700/60 bg-white dark:bg-navy-900 px-3.5 py-2 text-xs text-navy-900 dark:text-[#f4f1e8] focus:outline-none focus:border-amber-500"
+              />
+            )}
+          </div>
+
+          {globalNotice && (
+            <div className="rounded-xl border border-amber-300/80 dark:border-amber-700/60 bg-amber-50 dark:bg-amber-950/35 px-3.5 py-2.5 text-xs font-medium text-amber-900 dark:text-amber-200">
+              {globalNotice}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="submit"
+              disabled={isPublishingGlobal}
+              className="btn-press inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-bold text-xs shadow-sm whitespace-nowrap disabled:opacity-65"
+            >
+              {isPublishingGlobal ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Send className="w-4 h-4" />
+              )}
+              {isPublishingGlobal ? 'جاري النشر للتجار...' : 'نشر التحديثات الآن لجميع التجار'}
+            </button>
+            <p className="text-[11px] text-slate-500 dark:text-[#8ea0b3]">
+              يتم إرسال رابط APK أيضاً ضمن نفس البث المباشر بمجرد حفظه.
+            </p>
+          </div>
+        </form>
       </section>
 
       {/* Direct Android APK Download Link Configuration */}

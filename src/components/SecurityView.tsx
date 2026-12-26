@@ -1,13 +1,17 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Capacitor } from '@capacitor/core';
 import {
+  Building2,
   CheckCircle2,
+  CreditCard,
   Eye,
   EyeOff,
   Fingerprint,
   KeyRound,
   Lock,
   PencilLine,
+  Phone,
+  Save,
   ShieldAlert,
   ShieldCheck,
   Smartphone,
@@ -27,9 +31,19 @@ import {
   type SecurityMethod,
 } from '../lib/securityLock';
 
+import { toAsciiDigits } from '../lib/firebase';
+
+export interface MerchantProfileFields {
+  businessName: string;
+  businessPhone: string;
+  mastercardNumber: string;
+}
+
 interface SecurityViewProps {
   config: SecurityConfig;
   merchantName?: string;
+  merchantProfile?: MerchantProfileFields;
+  onSaveMerchantProfile?: (profile: MerchantProfileFields) => void;
   onUpdateConfig: (next: SecurityConfig) => void;
   onRequireVerification: (description: string, onVerified: () => void) => void;
   onLockNow: () => void;
@@ -39,6 +53,8 @@ interface SecurityViewProps {
 export function SecurityView({
   config,
   merchantName,
+  merchantProfile,
+  onSaveMerchantProfile,
   onUpdateConfig,
   onRequireVerification,
   onLockNow,
@@ -52,6 +68,28 @@ export function SecurityView({
   const [showPwd, setShowPwd] = useState(false);
   const [pwdError, setPwdError] = useState<string | null>(null);
   const [savingPwd, setSavingPwd] = useState(false);
+
+  const [businessNameInput, setBusinessNameInput] = useState(
+    merchantProfile?.businessName ?? '',
+  );
+  const [businessPhoneInput, setBusinessPhoneInput] = useState(
+    merchantProfile?.businessPhone ?? '',
+  );
+  const [mastercardInput, setMastercardInput] = useState(
+    merchantProfile?.mastercardNumber ?? '',
+  );
+  const [profileError, setProfileError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!merchantProfile) return;
+    setBusinessNameInput(merchantProfile.businessName);
+    setBusinessPhoneInput(merchantProfile.businessPhone);
+    setMastercardInput(merchantProfile.mastercardNumber);
+  }, [
+    merchantProfile?.businessName,
+    merchantProfile?.businessPhone,
+    merchantProfile?.mastercardNumber,
+  ]);
 
   useEffect(() => {
     let active = true;
@@ -225,6 +263,31 @@ export function SecurityView({
     });
   };
 
+  const handleSaveMerchantProfile = (e: FormEvent) => {
+    e.preventDefault();
+    if (!onSaveMerchantProfile) return;
+    setProfileError(null);
+
+    const cleanName = businessNameInput.trim().slice(0, 100);
+    const cleanPhone = toAsciiDigits(businessPhoneInput).trim().slice(0, 30);
+    const cleanCard = toAsciiDigits(mastercardInput).replace(/[^\d]/g, '').slice(0, 10);
+
+    if (cleanPhone && cleanPhone.replace(/[^\d]/g, '').length < 6) {
+      setProfileError('يرجى إدخال رقم هاتف صحيح (6 أرقام على الأقل).');
+      return;
+    }
+    if (cleanCard && cleanCard.length !== 10) {
+      setProfileError('رقم حساب ماستر كارد يجب أن يتكون من 10 أرقام بالضبط.');
+      return;
+    }
+
+    onSaveMerchantProfile({
+      businessName: cleanName,
+      businessPhone: cleanPhone,
+      mastercardNumber: cleanCard,
+    });
+  };
+
   const methodOptions: {
     id: SecurityMethod;
     title: string;
@@ -317,6 +380,121 @@ export function SecurityView({
           </span>
         </div>
       </div>
+
+      {/* Merchant Information Card */}
+      {merchantProfile && onSaveMerchantProfile && (
+        <section className="bg-white dark:bg-navy-900 border border-[#e4decf] dark:border-navy-800 rounded-2xl p-6 space-y-4 shadow-sm">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-gold-500/15 border border-gold-500/35 text-gold-700 dark:text-gold-300 flex items-center justify-center shrink-0">
+              <Building2 className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-base font-bold text-navy-900 dark:text-[#f4f1e8]">
+                معلومات التاجر
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-[#8ea0b3] mt-0.5 leading-relaxed">
+                أدخل اسم المحل أو الشركة ورقم الهاتف ورقم حساب الماستر كارد لتظهر تلقائياً في الكشوفات وإشعارات التذكير.
+              </p>
+            </div>
+          </div>
+
+          <form
+            onSubmit={handleSaveMerchantProfile}
+            className="space-y-4 pt-3 border-t border-[#ece7da] dark:border-navy-800"
+          >
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="merchant-profile-business-name"
+                  className="flex items-center gap-1.5 text-xs font-semibold text-navy-900 dark:text-[#dfe6ee]"
+                >
+                  <Building2 className="w-3.5 h-3.5 text-gold-600 dark:text-gold-400" />
+                  اسم المحل أو الشركة
+                </label>
+                <input
+                  id="merchant-profile-business-name"
+                  type="text"
+                  value={businessNameInput}
+                  onChange={(e) => {
+                    setBusinessNameInput(e.target.value);
+                    if (profileError) setProfileError(null);
+                  }}
+                  maxLength={100}
+                  placeholder="مثال: شركة النور للتجارة"
+                  className="w-full rounded-xl border border-[#e4decf] dark:border-navy-700 bg-[#faf8f2] dark:bg-navy-950 px-3.5 py-2.5 text-sm text-navy-900 dark:text-[#f4f1e8] focus:outline-none focus:ring-2 focus:ring-gold-500/40 focus:border-gold-500"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="merchant-profile-phone"
+                  className="flex items-center gap-1.5 text-xs font-semibold text-navy-900 dark:text-[#dfe6ee]"
+                >
+                  <Phone className="w-3.5 h-3.5 text-gold-600 dark:text-gold-400" />
+                  رقم الهاتف
+                </label>
+                <input
+                  id="merchant-profile-phone"
+                  type="tel"
+                  dir="ltr"
+                  value={businessPhoneInput}
+                  onChange={(e) => {
+                    setBusinessPhoneInput(e.target.value);
+                    if (profileError) setProfileError(null);
+                  }}
+                  maxLength={30}
+                  placeholder="07701234567"
+                  className="w-full rounded-xl border border-[#e4decf] dark:border-navy-700 bg-[#faf8f2] dark:bg-navy-950 px-3.5 py-2.5 text-sm font-mono text-left text-navy-900 dark:text-[#f4f1e8] focus:outline-none focus:ring-2 focus:ring-gold-500/40 focus:border-gold-500"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="merchant-profile-mastercard"
+                  className="flex items-center gap-1.5 text-xs font-semibold text-navy-900 dark:text-[#dfe6ee]"
+                >
+                  <CreditCard className="w-3.5 h-3.5 text-gold-600 dark:text-gold-400" />
+                  رقم حساب ماستر كارد
+                </label>
+                <input
+                  id="merchant-profile-mastercard"
+                  type="text"
+                  inputMode="numeric"
+                  dir="ltr"
+                  value={mastercardInput}
+                  onChange={(e) => {
+                    const digits = toAsciiDigits(e.target.value).replace(/[^\d]/g, '').slice(0, 10);
+                    setMastercardInput(digits);
+                    if (profileError) setProfileError(null);
+                  }}
+                  maxLength={10}
+                  placeholder="10 أرقام"
+                  className="w-full rounded-xl border border-[#e4decf] dark:border-navy-700 bg-[#faf8f2] dark:bg-navy-950 px-3.5 py-2.5 text-sm font-mono text-left text-navy-900 dark:text-[#f4f1e8] focus:outline-none focus:ring-2 focus:ring-gold-500/40 focus:border-gold-500"
+                />
+              </div>
+            </div>
+
+            {profileError && (
+              <p role="alert" className="text-xs font-medium text-rose-600 dark:text-rose-400">
+                {profileError}
+              </p>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <p className="text-[11px] text-slate-500 dark:text-[#8ea0b3]">
+                تُحفظ البيانات على جهازك وتتزامن تلقائياً مع حسابك السحابي عند الاتصال بالإنترنت.
+              </p>
+              <button
+                type="submit"
+                className="btn-press inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-gold-500 hover:bg-gold-400 text-navy-950 font-bold text-xs sm:text-sm whitespace-nowrap"
+              >
+                <Save className="w-4 h-4" />
+                حفظ معلومات التاجر
+              </button>
+            </div>
+          </form>
+        </section>
+      )}
 
       {/* Master Protection Card */}
       <section className="bg-white dark:bg-navy-900 border border-gold-500/35 dark:border-gold-500/30 rounded-2xl p-6 space-y-5 shadow-sm">

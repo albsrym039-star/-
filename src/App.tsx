@@ -2,8 +2,10 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import type { User } from 'firebase/auth';
 import {
   BarChart3,
+  FlaskConical,
   LayoutDashboard,
   Loader2,
+  Lock,
   LogOut,
   Menu,
   Moon,
@@ -14,6 +16,7 @@ import {
   Store,
   Sun,
   Users,
+  Wrench,
   X,
 } from 'lucide-react';
 import type {
@@ -107,6 +110,7 @@ const SecurityView = lazy(() =>
   import('./components/SecurityView').then((m) => ({ default: m.SecurityView })),
 );
 import { SecurityPromptModal } from './components/SecurityPromptModal';
+import { DemoUpgradeModal } from './components/DemoUpgradeModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { PWAStatusBanner } from './components/PWAStatusBanner';
 import {
@@ -114,6 +118,8 @@ import {
   loadAppAuthState,
   logoutApp,
   migrateLegacyDeveloperAuth,
+  saveAppAuthState,
+  updateApkDownloadUrl,
   updateMerchantCloudMeta,
   type AppAuthState,
   type DeveloperSecretPayload,
@@ -136,12 +142,18 @@ import {
 } from './lib/firebase';
 import {
   isPermissionDeniedError,
+  loadCachedGlobalAppConfig,
   loadMerchantLedgerFromFirestore,
   mergeCloudLedgerIntoLocal,
+  subscribeToGlobalAppConfig,
+  subscribeToMerchantProfile,
   syncMerchantLedgerDiffToFirestore,
+  type AppGlobalConfig,
 } from './lib/merchantCloudDb';
 
 const LOGIN_THEME_PREF_KEY = 'smart_debt_login_theme_v1';
+const DEMO_SCOPE_KEY = 'demo_trial';
+const DEMO_MAX_CONTACTS = 2;
 
 type IdleWindow = Window & {
   requestIdleCallback?: (callback: () => void, options?: { timeout: number }) => number;
@@ -165,7 +177,22 @@ export default function App() {
   const [merchantCloudStatus, setMerchantCloudStatus] = useState<
     'idle' | 'syncing' | 'synced' | 'offline' | 'error'
   >('idle');
+  const [globalConfig, setGlobalConfig] = useState<AppGlobalConfig>(() =>
+    loadCachedGlobalAppConfig(),
+  );
+  const [dismissedAnnouncementRev, setDismissedAnnouncementRev] = useState<number>(() => {
+    try {
+      return Number(window.localStorage.getItem('smart_debt_dismissed_rev_v1') || '0') || 0;
+    } catch {
+      return 0;
+    }
+  });
   const [firebaseAuthReady, setFirebaseAuthReady] = useState(false);
+  const [isDemoSession, setIsDemoSession] = useState(false);
+  const [demoLockModal, setDemoLockModal] = useState<{
+    title: string;
+    description: string;
+  } | null>(null);
 
   // Automatically encrypt legacy plaintext developer credentials on startup.
   useEffect(() => {
@@ -182,18 +209,25 @@ export default function App() {
   }, [authState]);
 
   const activeScopeKey = useMemo(() => {
+    if (isDemoSession) return DEMO_SCOPE_KEY;
     if (isDeveloperFirebaseUser(firebaseUser)) return 'developer';
     return authState.activeMerchantId ?? 'primary';
-  }, [authState.activeMerchantId, firebaseUser]);
+  }, [authState.activeMerchantId, firebaseUser, isDemoSession]);
 
   const activeMerchant = useMemo(() => {
-    if (!authState.loggedIn || authState.sessionRole !== 'merchant' || !authState.activeMerchantId) {
+    if (
+      isDemoSession ||
+      !authState.loggedIn ||
+      authState.sessionRole !== 'merchant' ||
+      !authState.activeMerchantId
+    ) {
       return null;
     }
     return authState.merchants.find((m) => m.id === authState.activeMerchantId) ?? null;
-  }, [authState]);
+  }, [authState, isDemoSession]);
 
   const isAuthenticated =
+    isDemoSession ||
     (authState.loggedIn && authState.sessionRole === 'merchant') ||
     isDeveloperFirebaseUser(firebaseUser);
 
@@ -288,11 +322,13 @@ export default function App() {
   const hydratedCloudKeyRef = useRef<string | null>(null);
   const activeMerchantRef = useRef(activeMerchant);
   const merchantFirebaseUserRef = useRef(merchantFirebaseUser);
+  const isDemoSessionRef = useRef(isDemoSession);
 
   activeScopeRef.current = activeScopeKey;
   activePageRef.current = activePage;
   activeMerchantRef.current = activeMerchant;
   merchantFirebaseUserRef.current = merchantFirebaseUser;
+  isDemoSessionRef.current = isDemoSession;
 
   useEffect(() => {
     databaseRef.current = database;
@@ -316,6 +352,10 @@ export default function App() {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 3600);
     toastTimersRef.current.add(timerId);
+  }, []);
+
+  const openDemoLock = useCallback((title: string, description: string) => {
+    setDemoLockModal({ title, description });
   }, []);
 
   const refreshDiagnostics = useCallback(async (db: LedgerDatabase, scope?: string) => {
@@ -603,6 +643,7 @@ export default function App() {
 
   const scheduleClientsZipRefresh = useCallback(
     (db: LedgerDatabase, scope?: string) => {
+      if (isDemoSessionRef.current) return;
       const targetScope = scope ?? activeScopeRef.current;
       const idleWin = window as IdleWindow;
       if (zipRefreshTimerRef.current !== null) {
@@ -661,6 +702,13 @@ export default function App() {
   }, [activePage, activeScopeKey, loadedScopeKey, refreshDiagnostics]);
 
   const handleExportClientsZip = useCallback(() => {
+    if (isDemoSessionRef.current) {
+      openDemoLock(
+        'سحب نسخة احتياطية (ZIP)',
+        'سحب واستعادة النسخ الاحتياطية المضغوطة (ZIP) متاح بعد تفعيل نسخة مدى الحياة فقط.',
+      );
+      return;
+    }
     if (!database || isExportingClientsZip) return;
     const scope = activeScopeRef.current;
     const idleWin = window as IdleWindow;
@@ -882,6 +930,202 @@ export default function App() {
       });
   }, [activeMerchant, activeScopeKey, loadedScopeKey, merchantFirebaseUser, pushToast, resetWorkspaceUiState]);
 
+  // Live listener for global developer updates (APK URL, broadcast banner, maintenance mode, support WhatsApp)
+  const lastGlobalRevisionRef = useRef(globalConfig.configRevision);
+  useEffect(() => {
+    return subscribeToGlobalAppConfig(merchantDb, (config) => {
+      const prevRev = lastGlobalRevisionRef.current;
+      lastGlobalRevisionRef.current = config.configRevision;
+      setGlobalConfig(config);
+
+      if (config.apkDownloadUrl) {
+        setAuthState((prev) => {
+          if (prev.apkDownloadUrl === config.apkDownloadUrl) return prev;
+          const updated = updateApkDownloadUrl(prev, config.apkDownloadUrl);
+          return updated.ok ? updated.state : prev;
+        });
+      }
+
+      if (prevRev > 0 && config.configRevision > prevRev && !isDeveloperFirebaseUser(firebaseUser)) {
+        pushToast('info', 'تم استقبال تحديث جديد من المطور تلقائياً.');
+      }
+    });
+  }, [firebaseUser, pushToast]);
+
+  // Live listener for developer changes & instant remote commands targeting the active merchant
+  useEffect(() => {
+    if (!activeMerchant || !merchantFirebaseUser) return;
+    const merchantId = activeMerchant.id;
+    const cmdStorageKey = `smart_debt_last_cmd_${merchantId}`;
+    let lastCloudMastercard: string | null = null;
+
+    return subscribeToMerchantProfile(merchantId, merchantDb, (cloudMerchant) => {
+      if (activeScopeRef.current !== merchantId) return;
+
+      // 1) Immediate remote suspension
+      if (!cloudMerchant.active) {
+        pushToast('error', 'تم إيقاف هذا الحساب مؤقتاً من قبل المطور للبرمجيات.');
+        resetWorkspaceUiState();
+        setAuthState((prev) => logoutApp(prev));
+        void signOutMerchantFirebase().catch(() => {});
+        return;
+      }
+
+      // 2) Auto-reflect developer profile edits (name, Mastercard, activation code)
+      setAuthState((prev) => {
+        const current = prev.merchants.find((m) => m.id === merchantId);
+        if (!current) return prev;
+        const nextName = cloudMerchant.name || current.name;
+        const nextMastercard = cloudMerchant.mastercardNumber;
+        const nextCode = cloudMerchant.activationCode || current.activationCode;
+        const needsUpdate =
+          current.name !== nextName ||
+          current.mastercardNumber !== nextMastercard ||
+          current.activationCode !== nextCode ||
+          current.active !== cloudMerchant.active;
+        if (!needsUpdate) return prev;
+        const nextState: AppAuthState = {
+          ...prev,
+          merchants: prev.merchants.map((m) =>
+            m.id === merchantId
+              ? {
+                  ...m,
+                  name: nextName,
+                  mastercardNumber: nextMastercard,
+                  activationCode: nextCode,
+                  active: cloudMerchant.active,
+                }
+              : m,
+          ),
+        };
+        saveAppAuthState(nextState);
+        return nextState;
+      });
+
+      const developerChangedMastercard =
+        lastCloudMastercard !== null &&
+        cloudMerchant.mastercardNumber !== lastCloudMastercard;
+      lastCloudMastercard = cloudMerchant.mastercardNumber;
+
+      if (
+        cloudMerchant.mastercardNumber &&
+        databaseRef.current &&
+        (developerChangedMastercard || !databaseRef.current.settings.mastercardNumber?.trim()) &&
+        databaseRef.current.settings.mastercardNumber !== cloudMerchant.mastercardNumber
+      ) {
+        const updatedDb: LedgerDatabase = {
+          ...databaseRef.current,
+          settings: {
+            ...databaseRef.current.settings,
+            mastercardNumber: cloudMerchant.mastercardNumber,
+          },
+        };
+        setDatabase(updatedDb);
+        databaseRef.current = updatedDb;
+        void saveLedgerDatabase(updatedDb, merchantId).catch(() => {});
+      }
+
+      // 3) Execute instant developer remote commands exactly once per commandNonce
+      const nonce = cloudMerchant.commandNonce ?? 0;
+      const cmdType = cloudMerchant.commandType ?? 'none';
+      if (nonce <= 0 || cmdType === 'none') return;
+
+      let lastHandled = 0;
+      try {
+        lastHandled = Number(window.localStorage.getItem(cmdStorageKey) || '0') || 0;
+      } catch {
+        lastHandled = 0;
+      }
+      if (nonce <= lastHandled) return;
+
+      try {
+        window.localStorage.setItem(cmdStorageKey, String(nonce));
+      } catch {
+        // ignore storage restrictions
+      }
+
+      if (cmdType === 'notify' && cloudMerchant.commandMessage) {
+        pushToast('info', `رسالة من المطور: ${cloudMerchant.commandMessage}`);
+      } else if (cmdType === 'force_sync') {
+        const currentLocal = databaseRef.current;
+        if (currentLocal) {
+          setMerchantCloudStatus('syncing');
+          void syncMerchantLedgerDiffToFirestore(merchantId, null, currentLocal, merchantDb)
+            .then(() => loadMerchantLedgerFromFirestore(merchantId, merchantDb))
+            .then(async (cloud) => {
+              if (activeScopeRef.current !== merchantId || !databaseRef.current) return;
+              const { merged, changed } = mergeCloudLedgerIntoLocal(databaseRef.current, cloud);
+              if (changed) {
+                const saved = await saveLedgerDatabase(merged, merchantId);
+                const updated = { ...merged, lastSavedAt: saved.savedAt };
+                setDatabase(updated);
+                databaseRef.current = updated;
+                lastCloudSnapshotRef.current = updated;
+              } else {
+                lastCloudSnapshotRef.current = databaseRef.current;
+              }
+              setMerchantCloudStatus('synced');
+              pushToast('success', 'تمت المزامنة الفورية مع قاعدة البيانات بأمر من المطور.');
+            })
+            .catch(() => {
+              setMerchantCloudStatus('offline');
+            });
+        }
+      } else if (cmdType === 'force_logout') {
+        pushToast(
+          'info',
+          cloudMerchant.commandMessage || 'تم تسجيل خروجك مؤقتاً من قبل المطور لتحديث الجلسة.',
+        );
+        resetWorkspaceUiState();
+        setAuthState((prev) => logoutApp(prev));
+        void signOutMerchantFirebase().catch(() => {});
+      } else if (cmdType === 'refresh_app') {
+        pushToast('info', 'جاري تحديث التطبيق لتطبيق آخر التعديلات...');
+        window.setTimeout(() => {
+          window.location.reload();
+        }, 700);
+      }
+    });
+  }, [activeMerchant, merchantFirebaseUser, pushToast, resetWorkspaceUiState]);
+
+  // Auto-sync pending local merchant edits immediately when internet connection returns
+  useEffect(() => {
+    const handleOnline = () => {
+      const mUser = merchantFirebaseUserRef.current;
+      const merchant = activeMerchantRef.current;
+      const currentLocal = databaseRef.current;
+      if (!mUser || !merchant || !currentLocal || activeScopeRef.current !== merchant.id) return;
+      setMerchantCloudStatus('syncing');
+      void syncMerchantLedgerDiffToFirestore(
+        merchant.id,
+        lastCloudSnapshotRef.current,
+        currentLocal,
+        merchantDb,
+      )
+        .then(({ wroteCount }) => {
+          if (activeScopeRef.current !== merchant.id) return;
+          lastCloudSnapshotRef.current = currentLocal;
+          setMerchantCloudStatus('synced');
+          if (wroteCount > 0) {
+            setAuthState((prev) =>
+              updateMerchantCloudMeta(prev, merchant.id, {
+                cloudSynced: true,
+                contactsCount: currentLocal.contacts.length,
+                transactionsCount: currentLocal.transactions.length,
+                lastSyncedAt: new Date().toISOString(),
+              }),
+            );
+          }
+        })
+        .catch(() => {
+          if (activeScopeRef.current !== merchant.id) return;
+          setMerchantCloudStatus('offline');
+        });
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, []);
+
   const summaries = useMemo(() => {
     if (!database) return [];
     return computeContactSummaries(database.contacts, database.transactions);
@@ -903,6 +1147,22 @@ export default function App() {
   );
 
   const navigate = (page: ActivePage) => {
+    if (isDemoSession && page === 'reports') {
+      setMobileMenuOpen(false);
+      openDemoLock(
+        'التقارير والتحليلات المالية',
+        'ميزة التقارير المتقدمة وأعمار الديون وطباعتها متاحة بعد تفعيل نسخة مدى الحياة.',
+      );
+      return;
+    }
+    if (isDemoSession && page === 'security') {
+      setMobileMenuOpen(false);
+      openDemoLock(
+        'الحماية والأمان بالبصمة',
+        'نظام القفل بالبصمة وكلمة المرور ومزامنة بيانات التاجر متاح في نسخة مدى الحياة.',
+      );
+      return;
+    }
     setActivePage(page);
     setSelectedContactId(null);
     setMobileMenuOpen(false);
@@ -911,6 +1171,29 @@ export default function App() {
       setContactsViewKey((k) => k + 1);
     }
     window.scrollTo({ top: 0, behavior: 'auto' });
+  };
+
+  const handleOpenAddContact = () => {
+    if (isDemoSession && (database?.contacts.length ?? 0) >= DEMO_MAX_CONTACTS) {
+      openDemoLock(
+        'الحد المجاني (2 عملاء)',
+        'لقد وصلت إلى الحد الأقصى في النسخة التجريبية (تسجيل 2 عملاء مجاناً). اطلب تفعيل نسخة مدى الحياة لإضافة عدد غير محدود من العملاء.',
+      );
+      return;
+    }
+    setEditingContact(null);
+    setContactModalOpen(true);
+  };
+
+  const handleOpenReminder = (summary: typeof summaries[number]) => {
+    if (isDemoSession) {
+      openDemoLock(
+        'تذكيرات واتساب و SMS',
+        'إرسال كشوفات وإشعارات واتساب ورسائل SMS تلقائياً متاح بعد تفعيل نسخة مدى الحياة.',
+      );
+      return;
+    }
+    setReminderState({ summary });
   };
 
   const navigateContactsWithFilter = (filter: BalanceFilter = 'all') => {
@@ -963,6 +1246,13 @@ export default function App() {
       void persistDatabase({ ...database, contacts: nextContacts });
       pushToast('success', 'تم تحديث بيانات الحساب بنجاح.');
     } else {
+      if (isDemoSessionRef.current && database.contacts.length >= DEMO_MAX_CONTACTS) {
+        openDemoLock(
+          'الحد المجاني (2 عملاء)',
+          'لقد وصلت إلى الحد الأقصى في النسخة التجريبية (تسجيل 2 عملاء مجاناً). اطلب تفعيل نسخة مدى الحياة لإضافة عدد غير محدود من العملاء.',
+        );
+        return;
+      }
       const newContact: Contact = {
         id: generateId('ct'),
         ...contactFields,
@@ -1611,6 +1901,7 @@ export default function App() {
   const effectiveReminderSettings = useMemo(() => {
     if (!database) return null;
     const linkedCard =
+      database.settings.mastercardNumber?.trim() ||
       activeMerchant?.mastercardNumber?.trim() ||
       devSession?.mastercardNumber?.trim() ||
       authState.mastercardNumber?.trim() ||
@@ -1618,6 +1909,23 @@ export default function App() {
     if (!linkedCard) return database.settings;
     return { ...database.settings, mastercardNumber: linkedCard };
   }, [database, activeMerchant, devSession, authState.mastercardNumber]);
+
+  const handleSaveMerchantProfile = useCallback(
+    (profile: { businessName: string; businessPhone: string; mastercardNumber: string }) => {
+      const currentDb = databaseRef.current;
+      if (!currentDb) return;
+      const nextSettings: LedgerSettings = {
+        ...currentDb.settings,
+        businessName: profile.businessName.trim() || DEFAULT_SETTINGS.businessName,
+        businessPhone: profile.businessPhone.trim(),
+        mastercardNumber: profile.mastercardNumber.trim(),
+      };
+      void persistDatabase({ ...currentDb, settings: nextSettings }).then(() => {
+        pushToast('success', 'تم حفظ معلومات التاجر بنجاح ومزامنتها تلقائياً.');
+      });
+    },
+    [persistDatabase, pushToast],
+  );
 
   useEffect(() => {
     setSecurityConfig(loadSecurityConfig(activeScopeKey));
@@ -1640,6 +1948,8 @@ export default function App() {
       hydratedCloudKeyRef.current = null;
       lastCloudSnapshotRef.current = null;
       setMerchantCloudStatus('idle');
+      setIsDemoSession(false);
+      setDemoLockModal(null);
       resetWorkspaceUiState();
       clearContactPickerDraft();
       setDatabase(null);
@@ -1664,7 +1974,13 @@ export default function App() {
     }
   }, [isDeveloperSession, activePage]);
 
-  const navItems: { id: ActivePage; label: string; icon: typeof LayoutDashboard; count?: number }[] = [
+  const navItems: {
+    id: ActivePage;
+    label: string;
+    icon: typeof LayoutDashboard;
+    count?: number;
+    locked?: boolean;
+  }[] = [
     { id: 'dashboard', label: 'لوحة التحكم', icon: LayoutDashboard },
     {
       id: 'contacts',
@@ -1673,8 +1989,8 @@ export default function App() {
       count: overdueCount > 0 ? overdueCount : undefined,
     },
     { id: 'transactions', label: 'سجل العمليات', icon: ReceiptText },
-    { id: 'reports', label: 'التقارير والتحليلات', icon: BarChart3 },
-    { id: 'security', label: 'الحماية والأمان', icon: ShieldCheck },
+    { id: 'reports', label: 'التقارير والتحليلات', icon: BarChart3, locked: isDemoSession },
+    { id: 'security', label: 'الحماية والأمان', icon: ShieldCheck, locked: isDemoSession },
     ...(isDeveloperSession
       ? [{ id: 'settings' as const, label: 'التخزين والإعدادات', icon: Settings }]
       : []),
@@ -1704,10 +2020,18 @@ export default function App() {
         <LoginView
           authState={authState}
           businessName={DEFAULT_SETTINGS.businessName}
+          supportWhatsApp={globalConfig.supportWhatsApp}
+          announcementText={
+            globalConfig.announcementActive ? globalConfig.announcementText : undefined
+          }
+          announcementLevel={globalConfig.announcementLevel}
+          appVersionLabel={globalConfig.appVersionLabel}
           theme={currentTheme}
           onToggleTheme={handleToggleTheme}
           onAuthChange={setAuthState}
           onLoginSuccess={(isFirstSetup, role, merchantName, nextDevSession) => {
+            setIsDemoSession(false);
+            setDemoLockModal(null);
             resetWorkspaceUiState();
             setDevSession(nextDevSession ?? null);
             const cleanName = merchantName?.trim();
@@ -1720,6 +2044,16 @@ export default function App() {
                   : cleanName
                     ? `مرحباً بعودتك، ${cleanName}! تم فتح قاعدة بياناتك الخاصة.`
                     : 'مرحباً بعودتك! تم فتح قاعدة بياناتك الخاصة.',
+            );
+          }}
+          onEnterDemo={() => {
+            resetWorkspaceUiState();
+            setDevSession(null);
+            setDemoLockModal(null);
+            setIsDemoSession(true);
+            pushToast(
+              'info',
+              'أهلاً بك في النسخة التجريبية — يمكنك تسجيل عميلين مجاناً وتجربة العمليات الأساسية.',
             );
           }}
           onNotify={(type, message) => pushToast(type, message)}
@@ -1750,6 +2084,41 @@ export default function App() {
       </div>
     );
   }
+
+  // Real-time maintenance gate controlled by the developer (developer bypasses it completely)
+  if (!isDeveloperSession && globalConfig.maintenanceMode) {
+    return (
+      <div className="min-h-dvh w-full flex items-center justify-center bg-[#f7f5ef] dark:bg-navy-950 p-6">
+        <div className="w-full max-w-md rounded-2xl border border-amber-300/80 dark:border-amber-700/60 bg-white dark:bg-navy-900 shadow-xl p-6 text-center space-y-4">
+          <div className="w-12 h-12 rounded-2xl bg-amber-500/15 border border-amber-500/40 text-amber-600 dark:text-amber-400 flex items-center justify-center mx-auto">
+            <Wrench className="w-6 h-6" />
+          </div>
+          <div className="space-y-1.5">
+            <h1 className="text-lg font-bold text-navy-900 dark:text-[#f4f1e8]">
+              تحديث وصيانة مؤقتة
+            </h1>
+            <p className="text-sm text-slate-600 dark:text-[#96a7b9] leading-relaxed">
+              {globalConfig.maintenanceMessage}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => handleLogout()}
+            className="btn-press inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl border border-[#e4decf] dark:border-navy-700 text-xs font-semibold text-navy-900 dark:text-[#e8e3d5]"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            العودة إلى شاشة الدخول
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const showLiveAnnouncement =
+    !isDeveloperSession &&
+    globalConfig.announcementActive &&
+    globalConfig.announcementText.trim().length > 0 &&
+    globalConfig.configRevision > dismissedAnnouncementRev;
 
   return (
     <div className="min-h-dvh w-full flex bg-[#f7f5ef] dark:bg-navy-950 text-navy-900 dark:text-[#f4f1e8]">
@@ -1788,11 +2157,13 @@ export default function App() {
                   <Icon className="w-4 h-4 shrink-0" />
                   {item.label}
                 </span>
-                {item.count !== undefined && (
+                {item.locked ? (
+                  <Lock className="w-3.5 h-3.5 text-gold-600 dark:text-gold-400 shrink-0" />
+                ) : item.count !== undefined ? (
                   <span className="text-xs font-mono tabular-nums text-amber-700 dark:text-amber-400">
                     {item.count}
                   </span>
-                )}
+                ) : null}
               </button>
             );
           })}
@@ -1860,6 +2231,31 @@ export default function App() {
               )}
             </span>
           </button>
+
+          {isDemoSession && (
+            <button
+              type="button"
+              onClick={() =>
+                openDemoLock(
+                  'تفعيل نسخة مدى الحياة',
+                  'أنت الآن تستخدم النسخة التجريبية المحدودة بعميلين فقط. اطلب تفعيل نسخة مدى الحياة لفتح كافة المزايا والنسخ الاحتياطي والمزامنة السحابية.',
+                )
+              }
+              className="w-full px-3 py-2 rounded-lg bg-gold-500/12 border border-gold-500/45 flex items-center gap-2 min-w-0 text-right hover:bg-gold-500/20 transition-colors"
+            >
+              <div className="w-6 h-6 rounded-md bg-gold-500/20 text-gold-700 dark:text-gold-300 flex items-center justify-center shrink-0">
+                <FlaskConical className="w-3.5 h-3.5" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-[11px] font-bold text-gold-800 dark:text-gold-300 truncate">
+                  وضع التجربة المجانية
+                </p>
+                <p className="text-[10px] text-slate-600 dark:text-[#96a7b9] truncate">
+                  العملاء: {Math.min(database.contacts.length, DEMO_MAX_CONTACTS)}/{DEMO_MAX_CONTACTS} · اطلب التفعيل
+                </p>
+              </div>
+            </button>
+          )}
 
           {activeMerchant && (
             <div className="px-3 py-2 rounded-lg bg-[#f7f5ef] dark:bg-navy-850 border border-gold-500/30 flex items-center gap-2 min-w-0">
@@ -1968,11 +2364,13 @@ export default function App() {
                       <Icon className="w-4 h-4" />
                       {item.label}
                     </span>
-                    {item.count !== undefined && (
+                    {item.locked ? (
+                      <Lock className="w-3.5 h-3.5 text-gold-600 dark:text-gold-400 shrink-0" />
+                    ) : item.count !== undefined ? (
                       <span className="text-xs font-mono text-amber-700 dark:text-amber-400">
                         {item.count}
                       </span>
-                    )}
+                    ) : null}
                   </button>
                 );
               })}
@@ -2088,6 +2486,65 @@ export default function App() {
         </header>
 
         <main className="flex-1 w-full p-4 sm:p-6 lg:p-8 pb-[calc(4.75rem+env(safe-area-inset-bottom))] lg:pb-8">
+          {isDemoSession && (
+            <div className="no-print mb-4 rounded-xl border border-gold-500/45 bg-gold-500/12 dark:bg-gold-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <FlaskConical className="w-4 h-4 text-gold-700 dark:text-gold-400 shrink-0" />
+                <p className="text-xs sm:text-sm font-semibold text-navy-900 dark:text-[#f4f1e8]">
+                  النسخة التجريبية — متبقي{' '}
+                  <span className="font-mono text-gold-800 dark:text-gold-300">
+                    {Math.max(0, DEMO_MAX_CONTACTS - database.contacts.length)}
+                  </span>{' '}
+                  من {DEMO_MAX_CONTACTS} عملاء مجانيين. النسخ الاحتياطي والتقارير وبعض المزايا مقفلة حتى التفعيل.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  openDemoLock(
+                    'تفعيل نسخة مدى الحياة',
+                    'فعّل نسخة مدى الحياة لإلغاء جميع الأقفال، وإضافة عملاء غير محدودين، وسحب النسخ الاحتياطية، وفتح التقارير والحماية والمزامنة السحابية.',
+                  )
+                }
+                className="btn-press inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-gold-500 hover:bg-gold-400 text-navy-950 font-bold text-xs whitespace-nowrap shrink-0"
+              >
+                <Lock className="w-3.5 h-3.5" />
+                تفعيل مدى الحياة
+              </button>
+            </div>
+          )}
+          {showLiveAnnouncement && (
+            <div
+              role="status"
+              className={`mb-4 rounded-xl border px-4 py-3 flex items-start justify-between gap-3 text-xs sm:text-sm font-medium ${
+                globalConfig.announcementLevel === 'warning'
+                  ? 'border-amber-300/80 dark:border-amber-700/60 bg-amber-50 dark:bg-amber-950/35 text-amber-900 dark:text-amber-200'
+                  : globalConfig.announcementLevel === 'success'
+                    ? 'border-emerald-300/80 dark:border-emerald-700/60 bg-emerald-50 dark:bg-emerald-950/35 text-emerald-900 dark:text-emerald-200'
+                    : 'border-sky-300/80 dark:border-sky-700/60 bg-sky-50 dark:bg-sky-950/35 text-sky-900 dark:text-sky-200'
+              }`}
+            >
+              <p className="leading-relaxed">{globalConfig.announcementText}</p>
+              <button
+                type="button"
+                aria-label="إغلاق الإشعار"
+                onClick={() => {
+                  setDismissedAnnouncementRev(globalConfig.configRevision);
+                  try {
+                    window.localStorage.setItem(
+                      'smart_debt_dismissed_rev_v1',
+                      String(globalConfig.configRevision),
+                    );
+                  } catch {
+                    // ignore
+                  }
+                }}
+                className="shrink-0 p-1 rounded-md opacity-75 hover:opacity-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
           <div
             key={selectedSummary ? `contact-${selectedSummary.contact.id}` : activePage}
             className="animate-view-enter"
@@ -2098,6 +2555,16 @@ export default function App() {
               summary={selectedSummary}
               transactions={selectedTransactions}
               settings={database.settings}
+              isDemoMode={isDemoSession}
+              onPrintStatement={
+                isDemoSession
+                  ? () =>
+                      openDemoLock(
+                        'طباعة كشف الحساب',
+                        'ميزة طباعة وتصدير كشف حساب العميل متاحة بعد تفعيل نسخة مدى الحياة.',
+                      )
+                  : undefined
+              }
               onBack={() => setSelectedContactId(null)}
               onEditContact={() =>
                 runProtectedAction(
@@ -2123,7 +2590,7 @@ export default function App() {
               }
               onEditTransaction={(tx) => setTxModalState({ open: true, editing: tx })}
               onDeleteTransaction={handleRequestDeleteTransaction}
-              onOpenReminder={() => setReminderState({ summary: selectedSummary })}
+              onOpenReminder={() => handleOpenReminder(selectedSummary)}
             />
           ) : activePage === 'dashboard' ? (
             <DashboardView
@@ -2131,11 +2598,8 @@ export default function App() {
               contacts={database.contacts}
               transactions={database.transactions}
               settings={database.settings}
-              merchantName={activeMerchant?.name}
-              onAddContact={() => {
-                setEditingContact(null);
-                setContactModalOpen(true);
-              }}
+              merchantName={isDemoSession ? 'النسخة التجريبية' : activeMerchant?.name}
+              onAddContact={handleOpenAddContact}
               onAddTransaction={(type = 'debit', contactId) =>
                 setTxModalState({ open: true, type, contactId })
               }
@@ -2143,7 +2607,7 @@ export default function App() {
                 setSelectedContactId(id);
                 setActivePage('contacts');
               }}
-              onOpenReminder={(s) => setReminderState({ summary: s })}
+              onOpenReminder={handleOpenReminder}
               onNavigateContacts={(f) => navigateContactsWithFilter(f)}
               onNavigateTransactions={() => navigate('transactions')}
             />
@@ -2155,16 +2619,15 @@ export default function App() {
               initialFilter={contactsInitialFilter}
               isExportingZip={isExportingClientsZip}
               lastZipUpdatedAt={clientsZipMeta?.updatedAt ?? null}
+              isDemoMode={isDemoSession}
+              demoContactLimit={DEMO_MAX_CONTACTS}
               onExportClientsZip={handleExportClientsZip}
-              onAddContact={() => {
-                setEditingContact(null);
-                setContactModalOpen(true);
-              }}
+              onAddContact={handleOpenAddContact}
               onOpenContact={(id) => setSelectedContactId(id)}
               onQuickTransaction={(contactId, type) =>
                 setTxModalState({ open: true, contactId, type })
               }
-              onOpenReminder={(s) => setReminderState({ summary: s })}
+              onOpenReminder={handleOpenReminder}
             />
           ) : activePage === 'transactions' ? (
             <TransactionsView
@@ -2193,6 +2656,13 @@ export default function App() {
             <SecurityView
               config={securityConfig}
               merchantName={activeMerchant?.name}
+              merchantProfile={{
+                businessName: database.settings.businessName,
+                businessPhone: database.settings.businessPhone || activeMerchant?.phone || '',
+                mastercardNumber:
+                  database.settings.mastercardNumber || activeMerchant?.mastercardNumber || '',
+              }}
+              onSaveMerchantProfile={handleSaveMerchantProfile}
               onUpdateConfig={handleUpdateSecurityConfig}
               onRequireVerification={(desc, onVerified) => {
                 setPendingVerification({
@@ -2238,11 +2708,8 @@ export default function App() {
               contacts={database.contacts}
               transactions={database.transactions}
               settings={database.settings}
-              merchantName={activeMerchant?.name}
-              onAddContact={() => {
-                setEditingContact(null);
-                setContactModalOpen(true);
-              }}
+              merchantName={isDemoSession ? 'النسخة التجريبية' : activeMerchant?.name}
+              onAddContact={handleOpenAddContact}
               onAddTransaction={(type = 'debit', contactId) =>
                 setTxModalState({ open: true, type, contactId })
               }
@@ -2250,7 +2717,7 @@ export default function App() {
                 setSelectedContactId(id);
                 setActivePage('contacts');
               }}
-              onOpenReminder={(s) => setReminderState({ summary: s })}
+              onOpenReminder={handleOpenReminder}
               onNavigateContacts={(f) => navigateContactsWithFilter(f)}
               onNavigateTransactions={() => navigate('transactions')}
             />
@@ -2295,7 +2762,12 @@ export default function App() {
                   : 'text-slate-500 dark:text-[#8ea0b3]'
               }`}
             >
-              <Icon className="w-4 h-4" />
+              <span className="relative inline-flex items-center justify-center">
+                <Icon className="w-4 h-4" />
+                {item.locked && (
+                  <Lock className="w-2.5 h-2.5 text-gold-600 dark:text-gold-400 absolute -top-1 -left-2" />
+                )}
+              </span>
               <span className="truncate max-w-full px-1">{shortLabel}</span>
             </button>
           );
@@ -2373,7 +2845,7 @@ export default function App() {
       )}
 
       <SecurityPromptModal
-        open={isActionProtected(securityConfig, 'app_open') && !appUnlocked}
+        open={!isDemoSession && isActionProtected(securityConfig, 'app_open') && !appUnlocked}
         mode="lock"
         config={securityConfig}
         title="فتح التطبيق"
@@ -2398,6 +2870,18 @@ export default function App() {
           action?.();
         }}
         onCancel={() => setPendingVerification(null)}
+      />
+
+      <DemoUpgradeModal
+        open={Boolean(demoLockModal)}
+        featureTitle={demoLockModal?.title ?? 'تفعيل نسخة مدى الحياة'}
+        description={
+          demoLockModal?.description ??
+          'هذه الميزة مقفلة في النسخة التجريبية. فعّل نسخة مدى الحياة لفتح كافة المزايا.'
+        }
+        supportWhatsApp={globalConfig.supportWhatsApp}
+        onClose={() => setDemoLockModal(null)}
+        onSwitchToLogin={() => handleLogout('يمكنك الآن تسجيل الدخول بحسابك المفعّل.')}
       />
 
       <PWAStatusBanner />
