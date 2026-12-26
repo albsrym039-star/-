@@ -1,7 +1,6 @@
 package com.smartdebtledger.app;
 
 import android.app.Activity;
-import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
@@ -25,16 +24,22 @@ public class ContactPickerPlugin extends Plugin {
 
     @PluginMethod
     public void pickContact(PluginCall call) {
-        Intent intent = new Intent(Intent.ACTION_PICK, ContactsContract.CommonDataKinds.Phone.CONTENT_URI);
-        intent.setType(ContactsContract.CommonDataKinds.Phone.CONTENT_TYPE);
+        Intent intent = new Intent(Intent.ACTION_PICK);
+        intent.setDataAndType(
+            ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+            ContactsContract.CommonDataKinds.Phone.CONTENT_TYPE
+        );
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+
         try {
             startActivityForResult(call, intent, "handlePickContactResult");
-        } catch (ActivityNotFoundException primaryError) {
+        } catch (Exception primaryError) {
             try {
                 Intent fallback = new Intent(Intent.ACTION_PICK, ContactsContract.Contacts.CONTENT_URI);
+                fallback.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                 startActivityForResult(call, fallback, "handlePickContactResult");
-            } catch (ActivityNotFoundException fallbackError) {
-                call.reject("No contacts app available on this device.");
+            } catch (Exception fallbackError) {
+                call.reject("No contacts app available on this device.", fallbackError);
             }
         }
     }
@@ -79,7 +84,7 @@ public class ContactPickerPlugin extends Plugin {
                 }
             }
         } catch (Exception ignored) {
-            // Fall through to ContactsContract.Contacts fallback lookup if a custom ROM returned a Contacts URI
+            // Fall through to ContactsContract.Contacts lookup for ROMs returning a contact URI
         }
 
         if (phone.isEmpty()) {

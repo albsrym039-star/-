@@ -153,9 +153,25 @@ export function parseVCardContact(rawText: string): { name: string; phone: strin
   return { name, phone };
 }
 
+function getDirectNativePlugin(): NativeContactPickerPlugin | null {
+  try {
+    const win = window as Window & {
+      Capacitor?: { Plugins?: { NativeContactPicker?: NativeContactPickerPlugin } };
+    };
+    const direct = win.Capacitor?.Plugins?.NativeContactPicker;
+    if (direct && typeof direct.pickContact === 'function') {
+      return direct;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 export function canUseNativeContactPicker(): boolean {
   try {
-    return Capacitor.isNativePlatform() && Capacitor.isPluginAvailable('NativeContactPicker');
+    if (!Capacitor.isNativePlatform()) return false;
+    return Capacitor.isPluginAvailable('NativeContactPicker') || Boolean(getDirectNativePlugin());
   } catch {
     return false;
   }
@@ -178,11 +194,13 @@ export function canUseWebContactPicker(): boolean {
  * 3) Returns 'unsupported' cleanly so the UI can offer .vcf file import or manual input.
  */
 export async function pickDeviceContact(): Promise<PickDeviceContactOutcome> {
-  // 1. Native Android APK bridge (Capacitor)
+  // 1. Native Android APK bridge (Capacitor) — check both registered wrapper and direct Plugins map
   if (Capacitor.isNativePlatform()) {
-    if (Capacitor.isPluginAvailable('NativeContactPicker')) {
+    const pluginAvailable = Capacitor.isPluginAvailable('NativeContactPicker');
+    const directPlugin = getDirectNativePlugin();
+    if (pluginAvailable || directPlugin) {
       try {
-        const res = await NativeContactPicker.pickContact();
+        const res = await (pluginAvailable ? NativeContactPicker : directPlugin!).pickContact();
         if (!res || res.cancelled) {
           return { status: 'cancelled' };
         }
@@ -196,19 +214,30 @@ export async function pickDeviceContact(): Promise<PickDeviceContactOutcome> {
           };
         }
         return { status: 'picked', name, phone };
-      } catch {
-        return {
-          status: 'error',
-          message: 'تعذر فتح تطبيق جهات الاتصال على الجهاز. يمكنك استيراد ملف (.vcf) أو إدخال الرقم يدوياً.',
-        };
+      } catch (err) {
+        const code =
+          typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as { code?: unknown }).code)
+            : '';
+        if (code !== 'UNIMPLEMENTED') {
+          return {
+            status: 'error',
+            message: 'تعذر فتح تطبيق جهات الاتصال على الجهاز. يمكنك استيراد ملف (.vcf) أو إدخال الرقم يدوياً.',
+          };
+        }
+        // If UNIMPLEMENTED, fall through to try Web Contact Picker below
       }
     }
 
-    return {
-      status: 'unsupported',
-      message:
-        'النسخة المثبتة من التطبيق قديمة ولا تحتوي على جسر جهات الاتصال. حدّث التطبيق (APK) أو اختر ملف جهة اتصال (.vcf) أو أدخل الرقم يدوياً.',
-    };
+    // Fall through to Web Contact Picker if available in this Android WebView
+    const webContacts = (navigator as NavigatorWithContacts).contacts;
+    if (!webContacts || typeof webContacts.select !== 'function') {
+      return {
+        status: 'unsupported',
+        message:
+          'النسخة المثبتة من التطبيق قديمة ولا تحتوي على جسر جهات الاتصال. حدّث التطبيق (APK) أو اختر ملف جهة اتصال (.vcf) أو أدخل الرقم يدوياً.',
+      };
+    }
   }
 
   // 2. Check embedded iframe restriction
