@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
+  AlertCircle,
   Briefcase,
   Check,
   CheckCircle2,
@@ -10,6 +11,7 @@ import {
   Eye,
   EyeOff,
   Globe,
+  Loader2,
   Lock,
   MessageCircle,
   PauseCircle,
@@ -33,17 +35,32 @@ import {
   deleteMerchantAccount,
   deleteWhatsAppChannel,
   hasDeveloperAuth,
+  mergeCloudMerchantsIntoAuthState,
   regenerateMerchantCode,
   sanitizeMastercardNumber,
   toggleMerchantAccountActive,
   toggleWhatsAppChannel,
   unlockDeveloperSessionByPassword,
   updateApkDownloadUrl,
+  updateMerchantCloudMeta,
   type AppAuthState,
   type DeveloperSecretPayload,
   type MerchantAccount,
   type WhatsAppChannelKind,
 } from '../lib/appAuth';
+import {
+  getCurrentDeveloperUser,
+  provisionMerchantAuthAccount,
+  sendDeveloperEmailVerification,
+} from '../lib/firebase';
+import {
+  deleteMerchantFromFirestore,
+  formatCloudErrorMessage,
+  listMerchantsFromFirestore,
+  provisionMerchantInFirestore,
+  setMerchantActiveInFirestore,
+  updateMerchantCodeInFirestore,
+} from '../lib/merchantCloudDb';
 import { WhatsAppChannelButtons } from './WhatsAppChannelButtons';
 import { QrCodeModal } from './QrCodeModal';
 
@@ -102,11 +119,22 @@ export function LifetimeActivationCard({
   const [merchantMastercard, setMerchantMastercard] = useState('');
   const [showMerchantPassword, setShowMerchantPassword] = useState(false);
   const [merchantError, setMerchantError] = useState<string | null>(null);
+  const [merchantCloudNotice, setMerchantCloudNotice] = useState<string | null>(null);
+  const [isProvisioningMerchant, setIsProvisioningMerchant] = useState(false);
+  const [isRefreshingCloud, setIsRefreshingCloud] = useState(false);
+  const [syncingMerchantId, setSyncingMerchantId] = useState<string | null>(null);
+  const [verificationSent, setVerificationSent] = useState(false);
+  const [isSendingVerification, setIsSendingVerification] = useState(false);
   const [lastActivatedMerchant, setLastActivatedMerchant] = useState<MerchantAccount | null>(null);
   const [merchantSearch, setMerchantSearch] = useState('');
   const [revealedMerchantIds, setRevealedMerchantIds] = useState<Record<string, boolean>>({});
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const devUser = getCurrentDeveloperUser();
+  const isDevEmailUnverified = Boolean(devUser && !devUser.emailVerified);
+  const authStateRef = useRef(authState);
+  authStateRef.current = authState;
 
   // Developer WhatsApp / WhatsApp Business channels state
   const [showAddChannelForm, setShowAddChannelForm] = useState(false);
@@ -133,6 +161,58 @@ export function LifetimeActivationCard({
     };
   }, []);
 
+  const refreshMerchantsFromCloud = async (silent = false) => {
+    const user = getCurrentDeveloperUser();
+    if (!user || !user.emailVerified) {
+      if (!silent) {
+        setMerchantCloudNotice(
+          'يرجى توثيق بريد المطور أولاً لتفعيل قراءة وتخزين حسابات التجار في قاعدة البيانات السحابية.',
+        );
+      }
+      return;
+    }
+    setIsRefreshingCloud(true);
+    setMerchantCloudNotice(null);
+    try {
+      const cloudRecords = await listMerchantsFromFirestore();
+      const merged = mergeCloudMerchantsIntoAuthState(authStateRef.current, cloudRecords);
+      onAuthChange(merged);
+      if (!silent) {
+        onNotify('info', `تم تحديث قائمة التجار من قاعدة البيانات (${cloudRecords.length} حساب).`);
+      }
+    } catch (error) {
+      if (!silent) {
+        setMerchantCloudNotice(
+          formatCloudErrorMessage(error, 'تعذر تحميل حسابات التجار من قاعدة البيانات.'),
+        );
+      }
+    } finally {
+      setIsRefreshingCloud(false);
+    }
+  };
+
+  useEffect(() => {
+    void refreshMerchantsFromCloud(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleSendDevVerification = async () => {
+    if (isSendingVerification) return;
+    setIsSendingVerification(true);
+    setMerchantCloudNotice(null);
+    try {
+      await sendDeveloperEmailVerification();
+      setVerificationSent(true);
+      onNotify('success', 'تم إرسال رابط التوثيق إلى بريد المطور. بعد الضغط عليه أعد تسجيل الدخول.');
+    } catch (error) {
+      setMerchantCloudNotice(
+        formatCloudErrorMessage(error, 'تعذر إرسال رسالة التوثيق. حاول بعد قليل.'),
+      );
+    } finally {
+      setIsSendingVerification(false);
+    }
+  };
+
   const markCopied = (key: string) => {
     setCopiedKey(key);
     if (copyTimerRef.current !== null) {
@@ -154,6 +234,11 @@ export function LifetimeActivationCard({
     [authState.merchants],
   );
 
+  const cloudMerchantsCount = useMemo(
+    () => authState.merchants.filter((m) => m.cloudSynced).length,
+    [authState.merchants],
+  );
+
   const filteredMerchants = useMemo(() => {
     const q = merchantSearch.trim().toLowerCase();
     if (!q) return authState.merchants;
@@ -165,43 +250,151 @@ export function LifetimeActivationCard({
     );
   }, [authState.merchants, merchantSearch]);
 
-  const handleActivateMerchant = (e: FormEvent) => {
+  const handleActivateMerchant = async (e: FormEvent) => {
     e.preventDefault();
+    if (isProvisioningMerchant) return;
     setMerchantError(null);
+    setMerchantCloudNotice(null);
+
+    const submittedPassword = merchantPassword;
     const result = activateMerchantAccount(
       authState,
       merchantName,
       merchantPhone,
-      merchantPassword,
+      submittedPassword,
       merchantMastercard,
     );
     if (!result.ok || !result.merchant) {
       setMerchantError(result.error ?? 'تعذر تفعيل حساب التاجر.');
       return;
     }
-    onAuthChange(result.state);
-    setLastActivatedMerchant(result.merchant);
+
+    let nextState = result.state;
+    let savedMerchant = result.merchant;
+    onAuthChange(nextState);
+    setLastActivatedMerchant(savedMerchant);
+
+    const msg = buildMerchantWhatsAppMessage(savedMerchant, businessName);
+    void writeClipboard(msg);
+
+    const currentDev = getCurrentDeveloperUser();
+    if (submittedPassword.length < 6) {
+      setMerchantCloudNotice(
+        'تم حفظ الحساب محلياً فقط. لإنشاء قاعدة بيانات سحابية ضخمة للتاجر استخدم كلمة مرور من 6 أحرف أو أرقام على الأقل.',
+      );
+      onNotify('info', `تم تفعيل حساب (${savedMerchant.phone}) محلياً.`);
+    } else if (!currentDev) {
+      setMerchantCloudNotice(
+        'تم حفظ الحساب محلياً. سجّل الدخول بحساب المطور لربطه بقاعدة البيانات السحابية.',
+      );
+      onNotify('info', `تم تفعيل حساب (${savedMerchant.phone}) محلياً.`);
+    } else if (!currentDev.emailVerified) {
+      setMerchantCloudNotice(
+        'تم حفظ الحساب محلياً. يرجى توثيق بريد المطور أولاً لإنشاء قاعدة بيانات التاجر في السحابة.',
+      );
+      onNotify('info', `تم تفعيل حساب (${savedMerchant.phone}) محلياً.`);
+    } else {
+      setIsProvisioningMerchant(true);
+      try {
+        const authProvision = await provisionMerchantAuthAccount(
+          savedMerchant.phone,
+          submittedPassword,
+        );
+        await provisionMerchantInFirestore(
+          savedMerchant,
+          authProvision.uid,
+          currentDev.email || 'albsrym039@gmail.com',
+        );
+        nextState = updateMerchantCloudMeta(nextState, savedMerchant.id, {
+          cloudSynced: true,
+          authUid: authProvision.uid,
+          contactsCount: savedMerchant.contactsCount ?? 0,
+          transactionsCount: savedMerchant.transactionsCount ?? 0,
+        });
+        savedMerchant =
+          nextState.merchants.find((m) => m.id === savedMerchant.id) ?? savedMerchant;
+        onAuthChange(nextState);
+        setLastActivatedMerchant(savedMerchant);
+        onNotify(
+          'success',
+          result.isUpdate
+            ? `تم تحديث حساب التاجر (${savedMerchant.phone}) وقاعدته السحابية بنجاح.`
+            : `تم فتح حساب التاجر (${savedMerchant.phone}) وإنشاء قاعدة بياناته السحابية الضخمة بنجاح.`,
+        );
+      } catch (error) {
+        setMerchantCloudNotice(
+          formatCloudErrorMessage(
+            error,
+            'تم حفظ الحساب محلياً، لكن تعذر إنشاؤه في قاعدة البيانات السحابية حالياً. يمكنك الضغط على «ربط بالسحابة» لاحقاً.',
+          ),
+        );
+        onNotify('info', `تم حفظ حساب (${savedMerchant.phone}) محلياً بانتظار المزامنة السحابية.`);
+      } finally {
+        setIsProvisioningMerchant(false);
+      }
+    }
+
     setMerchantName('');
     setMerchantPhone('');
     setMerchantPassword('');
     setMerchantMastercard('');
     setShowMerchantPassword(false);
-
-    const msg = buildMerchantWhatsAppMessage(result.merchant, businessName);
-    void writeClipboard(msg);
-    onNotify(
-      'success',
-      result.isUpdate
-        ? `تم تحديث حساب التاجر (${result.merchant.phone}) وربط الماستر كارد بالإشعارات.`
-        : `تم تفعيل حساب التاجر (${result.merchant.phone}) وربط الماستر كارد بالإشعارات مباشرة.`,
-    );
   };
 
-  const handleToggleMerchantActive = (merchant: MerchantAccount) => {
+  const handleSyncSingleMerchantToCloud = async (merchant: MerchantAccount) => {
+    if (syncingMerchantId) return;
+    setMerchantCloudNotice(null);
+    const currentDev = getCurrentDeveloperUser();
+    if (!currentDev || !currentDev.emailVerified) {
+      setMerchantCloudNotice('يرجى تسجيل الدخول بحساب المطور وتوثيق البريد الإلكتروني أولاً.');
+      return;
+    }
+    if (!merchant.password || merchant.password === '••••••••' || merchant.password.length < 6) {
+      setMerchantCloudNotice(
+        'لربط هذا الحساب بقاعدة البيانات السحابية، أعد إدخال رقم هاتفه وكلمة مرور من 6 أحرف على الأقل في النموذج أعلاه.',
+      );
+      return;
+    }
+    setSyncingMerchantId(merchant.id);
+    try {
+      const authProvision = await provisionMerchantAuthAccount(merchant.phone, merchant.password);
+      await provisionMerchantInFirestore(
+        merchant,
+        authProvision.uid,
+        currentDev.email || 'albsrym039@gmail.com',
+      );
+      const nextState = updateMerchantCloudMeta(authState, merchant.id, {
+        cloudSynced: true,
+        authUid: authProvision.uid,
+        contactsCount: merchant.contactsCount ?? 0,
+        transactionsCount: merchant.transactionsCount ?? 0,
+      });
+      onAuthChange(nextState);
+      onNotify('success', `تم إنشاء قاعدة البيانات السحابية لحساب (${merchant.phone}) بنجاح.`);
+    } catch (error) {
+      setMerchantCloudNotice(
+        formatCloudErrorMessage(error, 'تعذر ربط حساب التاجر بقاعدة البيانات السحابية.'),
+      );
+    } finally {
+      setSyncingMerchantId(null);
+    }
+  };
+
+  const handleToggleMerchantActive = async (merchant: MerchantAccount) => {
+    const targetActive = !merchant.active;
     const next = toggleMerchantAccountActive(authState, merchant.id);
     onAuthChange(next);
     if (lastActivatedMerchant?.id === merchant.id) {
-      setLastActivatedMerchant({ ...merchant, active: !merchant.active });
+      setLastActivatedMerchant({ ...merchant, active: targetActive });
+    }
+    if (merchant.cloudSynced) {
+      try {
+        await setMerchantActiveInFirestore(merchant.id, targetActive);
+      } catch (error) {
+        setMerchantCloudNotice(
+          formatCloudErrorMessage(error, 'تم تحديث الحالة محلياً لكن تعذر تحديثها سحابياً.'),
+        );
+      }
     }
     onNotify(
       'info',
@@ -211,22 +404,40 @@ export function LifetimeActivationCard({
     );
   };
 
-  const handleDeleteMerchant = (merchant: MerchantAccount) => {
+  const handleDeleteMerchant = async (merchant: MerchantAccount) => {
     const next = deleteMerchantAccount(authState, merchant.id);
     onAuthChange(next);
     setConfirmDeleteId(null);
     if (lastActivatedMerchant?.id === merchant.id) {
       setLastActivatedMerchant(null);
     }
+    if (merchant.cloudSynced) {
+      try {
+        await deleteMerchantFromFirestore(merchant.id);
+      } catch (error) {
+        setMerchantCloudNotice(
+          formatCloudErrorMessage(error, 'تم حذف الحساب محلياً، وتعذر حذف سجله من السحابة.'),
+        );
+      }
+    }
     onNotify('info', `تم حذف حساب التاجر (${merchant.phone}).`);
   };
 
-  const handleRegenerateMerchantCode = (merchant: MerchantAccount) => {
+  const handleRegenerateMerchantCode = async (merchant: MerchantAccount) => {
     const next = regenerateMerchantCode(authState, merchant.id);
     onAuthChange(next);
     const updated = next.merchants.find((m) => m.id === merchant.id);
     if (updated && lastActivatedMerchant?.id === merchant.id) {
       setLastActivatedMerchant(updated);
+    }
+    if (updated && merchant.cloudSynced) {
+      try {
+        await updateMerchantCodeInFirestore(merchant.id, updated.activationCode);
+      } catch (error) {
+        setMerchantCloudNotice(
+          formatCloudErrorMessage(error, 'تم تجديد الكود محلياً وتعذر تحديثه سحابياً.'),
+        );
+      }
     }
     onNotify('info', `تم توليد كود تفعيل جديد لحساب (${merchant.phone}).`);
   };
@@ -355,8 +566,33 @@ export function LifetimeActivationCard({
           </span>
         </div>
 
+        {isDevEmailUnverified && (
+          <div className="rounded-xl border border-amber-300/80 dark:border-amber-700/60 bg-amber-50/85 dark:bg-amber-950/35 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+              <div className="space-y-0.5">
+                <p className="font-bold">يلزم توثيق بريد المطور لتفعيل قاعدة البيانات السحابية</p>
+                <p className="text-[11px] opacity-90">
+                  {verificationSent
+                    ? 'تم إرسال رابط التوثيق لبريدك. افتحه ثم أعد تسجيل الدخول بحساب المطور.'
+                    : 'تتحقق قواعد الحماية في Firestore من توثيق بريد المطور قبل السماح بإنشاء حسابات التجار السحابية.'}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={isSendingVerification || verificationSent}
+              onClick={() => void handleSendDevVerification()}
+              className="btn-press inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold whitespace-nowrap disabled:opacity-60 self-start sm:self-center"
+            >
+              {isSendingVerification && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              {verificationSent ? 'تم إرسال الرابط' : 'إرسال رابط التوثيق'}
+            </button>
+          </div>
+        )}
+
         <form
-          onSubmit={handleActivateMerchant}
+          onSubmit={(e) => void handleActivateMerchant(e)}
           className="space-y-4 pt-3 border-t border-[#ece7da] dark:border-navy-800"
         >
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -422,7 +658,7 @@ export function LifetimeActivationCard({
                     setMerchantPassword(e.target.value);
                     if (merchantError) setMerchantError(null);
                   }}
-                  placeholder="4 أحرف أو أرقام على الأقل"
+                  placeholder="6 أحرف أو أرقام على الأقل (للقاعدة السحابية)"
                   className="w-full rounded-xl border border-[#e4decf] dark:border-navy-700 bg-[#faf8f2] dark:bg-navy-950 pr-9 pl-9 py-2.5 text-sm text-right text-navy-900 dark:text-[#f4f1e8] focus:outline-none focus:ring-2 focus:ring-gold-500/40 focus:border-gold-500"
                 />
                 <button
@@ -486,16 +722,31 @@ export function LifetimeActivationCard({
             </div>
           )}
 
+          {merchantCloudNotice && (
+            <div
+              role="status"
+              className="rounded-xl border border-amber-300/80 dark:border-amber-700/60 bg-amber-50 dark:bg-amber-950/35 px-3.5 py-2.5 flex items-start gap-2 text-xs font-medium text-amber-900 dark:text-amber-200"
+            >
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+              <span>{merchantCloudNotice}</span>
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="submit"
-              className="btn-press btn-gold-shimmer inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-gold-500 hover:bg-gold-400 text-navy-950 font-bold text-sm shadow-sm whitespace-nowrap"
+              disabled={isProvisioningMerchant}
+              className="btn-press btn-gold-shimmer inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-gold-500 hover:bg-gold-400 text-navy-950 font-bold text-sm shadow-sm whitespace-nowrap disabled:opacity-65"
             >
-              <UserPlus className="w-4 h-4" />
-              تفعيل حساب التاجر
+              {isProvisioningMerchant ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <UserPlus className="w-4 h-4" />
+              )}
+              {isProvisioningMerchant ? 'جاري فتح قاعدة البيانات...' : 'تفعيل حساب التاجر'}
             </button>
             <p className="text-[11px] text-slate-500 dark:text-[#8ea0b3]">
-              إذا كان رقم الهاتف مسجلاً مسبقاً، سيتم تحديث كلمة المرور وإعادة تفعيل الحساب مباشرة.
+              يُنشئ التطبيق قاعدة بيانات سحابية ضخمة ومعزولة لكل تاجر برقم هاتفه دون أي حد لحجم السجلات.
             </p>
           </div>
         </form>
@@ -548,9 +799,25 @@ export function LifetimeActivationCard({
         {/* Activated Merchant Accounts List */}
         <div className="pt-3 border-t border-[#ece7da] dark:border-navy-800 space-y-3">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-            <h3 className="text-xs font-bold text-navy-900 dark:text-[#e8e3d5]">
-              حسابات التجار المسجلة ({authState.merchants.length})
-            </h3>
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="text-xs font-bold text-navy-900 dark:text-[#e8e3d5]">
+                حسابات التجار المسجلة ({authState.merchants.length})
+              </h3>
+              {cloudMerchantsCount > 0 && (
+                <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                  · {cloudMerchantsCount} مرتبطة بقاعدة البيانات السحابية
+                </span>
+              )}
+              <button
+                type="button"
+                disabled={isRefreshingCloud}
+                onClick={() => void refreshMerchantsFromCloud(false)}
+                className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#e4decf] dark:border-navy-700 bg-white dark:bg-navy-900 text-[11px] font-semibold text-slate-700 dark:text-[#c7d3df] hover:border-gold-500/40 disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3 h-3 ${isRefreshingCloud ? 'animate-spin' : ''}`} />
+                تحديث
+              </button>
+            </div>
             {authState.merchants.length >= 3 && (
               <div className="relative sm:w-64">
                 <Search className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400" />
@@ -633,10 +900,26 @@ export function LifetimeActivationCard({
                                 </>
                               )}
                             </span>
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium border border-sky-200 dark:border-sky-800/60 bg-sky-50 dark:bg-sky-950/35 text-sky-700 dark:text-sky-300">
-                              <Database className="w-3 h-3" />
-                              قاعدة بيانات مستقلة
-                            </span>
+                            {merchant.cloudSynced ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium border border-sky-200 dark:border-sky-800/60 bg-sky-50 dark:bg-sky-950/35 text-sky-700 dark:text-sky-300">
+                                <Database className="w-3 h-3" />
+                                قاعدة سحابية · {merchant.contactsCount ?? 0} عميل · {merchant.transactionsCount ?? 0} عملية
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={syncingMerchantId === merchant.id}
+                                onClick={() => void handleSyncSingleMerchantToCloud(merchant)}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium border border-amber-300/80 dark:border-amber-700/60 bg-amber-50 dark:bg-amber-950/35 text-amber-800 dark:text-amber-300 hover:bg-amber-100/70 disabled:opacity-60"
+                              >
+                                {syncingMerchantId === merchant.id ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Database className="w-3 h-3" />
+                                )}
+                                محلي فقط — ربط بالسحابة
+                              </button>
+                            )}
                           </div>
                           <p className="text-xs font-mono text-slate-600 dark:text-[#96a7b9] mt-0.5" dir="ltr">
                             {merchant.phone}
@@ -756,7 +1039,7 @@ export function LifetimeActivationCard({
                           </button>
                           <button
                             type="button"
-                            onClick={() => handleRegenerateMerchantCode(merchant)}
+                            onClick={() => void handleRegenerateMerchantCode(merchant)}
                             title="توليد كود جديد"
                             aria-label="توليد كود تفعيل جديد"
                             className="p-1.5 rounded-md text-slate-500 hover:text-gold-600 dark:hover:text-gold-300 hover:bg-slate-100 dark:hover:bg-navy-800"
@@ -798,7 +1081,7 @@ export function LifetimeActivationCard({
                       <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="button"
-                          onClick={() => handleToggleMerchantActive(merchant)}
+                          onClick={() => void handleToggleMerchantActive(merchant)}
                           className={`btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold whitespace-nowrap ${
                             merchant.active
                               ? 'border-amber-300/80 dark:border-amber-700/60 bg-amber-50/70 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300 hover:bg-amber-100/70 dark:hover:bg-amber-950/50'
@@ -813,7 +1096,7 @@ export function LifetimeActivationCard({
                           <div className="inline-flex items-center gap-1.5">
                             <button
                               type="button"
-                              onClick={() => handleDeleteMerchant(merchant)}
+                              onClick={() => void handleDeleteMerchant(merchant)}
                               className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold whitespace-nowrap"
                             >
                               تأكيد الحذف
@@ -1143,7 +1426,7 @@ export function LifetimeActivationCard({
                 رابط تحميل ملف التطبيق (APK) المباشر
               </h2>
               <p className="text-xs text-slate-500 dark:text-[#8ea0b3] mt-0.5">
-                ضع رابط ملف APK المرفوع (من GitHub Releases أو Google Drive) ليعمل زر التحميل في شاشة الدخول مباشرةً
+                ضع رابط ملف APK المرفوع (من GitHub Releases أو Google Drive) ليعمل زر التحميل في نافذة التثبيت وصفحة التثبيت مباشرةً
               </p>
             </div>
           </div>
@@ -1151,7 +1434,7 @@ export function LifetimeActivationCard({
           {authState.apkDownloadUrl && (
             <span className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/35 text-emerald-700 dark:text-emerald-300 whitespace-nowrap self-start sm:self-center">
               <CheckCircle2 className="w-3.5 h-3.5" />
-              مرتبط بشاشة الدخول
+              مرتبط بنافذة التثبيت
             </span>
           )}
         </div>
@@ -1166,7 +1449,7 @@ export function LifetimeActivationCard({
                 setApkUrlInput(e.target.value);
                 if (apkUrlError) setApkUrlError(null);
               }}
-              placeholder="https://example.com/smart-debt-ledger.apk"
+              placeholder="https://github.com/albsrym039-star/-/releases/download/latest/smart-debt-ledger.apk"
               className="flex-1 rounded-xl border border-[#e4decf] dark:border-navy-700 bg-[#faf8f2] dark:bg-navy-950 px-3.5 py-2.5 text-sm text-right font-mono text-navy-900 dark:text-[#f4f1e8] focus:outline-none focus:ring-2 focus:ring-gold-500/40 focus:border-gold-500"
             />
             <button

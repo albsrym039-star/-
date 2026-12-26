@@ -25,14 +25,19 @@ import {
   loginWithCredentials,
   regenerateLifetimeCode,
   sanitizeMastercardNumber,
+  upsertMerchantFromCloudLogin,
   verifyDeveloperLogin,
   type AppAuthState,
   type DeveloperSecretPayload,
 } from '../lib/appAuth';
 import {
   getMaskedDeveloperEmail,
+  merchantDb,
   signInDeveloperWithFirebase,
+  signInMerchantWithFirebase,
+  signOutMerchantFirebase,
 } from '../lib/firebase';
+import { findMerchantByAuthUid, touchMerchantLogin } from '../lib/merchantCloudDb';
 
 interface LoginViewProps {
   authState: AppAuthState;
@@ -194,8 +199,50 @@ export function LoginView({
       const loggedInMerchant = result.state.activeMerchantId
         ? result.state.merchants.find((m) => m.id === result.state.activeMerchantId)
         : null;
+      // Silently establish merchant Firebase Auth session for scalable Firestore sync
+      if (password.length >= 6 && loggedInMerchant) {
+        void signInMerchantWithFirebase(trimmedPhone, password)
+          .then(() => touchMerchantLogin(loggedInMerchant.id, merchantDb))
+          .catch(() => {
+            // Merchant may be local-only or offline; local session still works immediately.
+          });
+      }
       onLoginSuccess(Boolean(result.isFirstSetup), 'merchant', loggedInMerchant?.name);
       return;
+    }
+
+    // Fallback: remote merchant account created by the developer on another device
+    if (password.length >= 6) {
+      setIsSubmitting(true);
+      try {
+        const fbUser = await signInMerchantWithFirebase(trimmedPhone, password);
+        const cloudMerchant = await findMerchantByAuthUid(fbUser.uid, merchantDb);
+        if (!cloudMerchant) {
+          await signOutMerchantFirebase().catch(() => {});
+          setFormError('لم يتم العثور على قاعدة بيانات مرتبطة بهذا الحساب.');
+          return;
+        }
+        if (!cloudMerchant.active) {
+          await signOutMerchantFirebase().catch(() => {});
+          setFormError('هذا الحساب موقوف مؤقتاً. يرجى التواصل مع المطور للبرمجيات لإعادة التفعيل.');
+          return;
+        }
+        const upserted = upsertMerchantFromCloudLogin(authState, cloudMerchant, password);
+        onAuthChange(upserted.state);
+        void touchMerchantLogin(cloudMerchant.id, merchantDb).catch(() => {});
+        onLoginSuccess(false, 'merchant', cloudMerchant.name);
+        return;
+      } catch (cloudError) {
+        const msg = cloudError instanceof Error ? cloudError.message : '';
+        if (msg.includes('لا يوجد اتصال')) {
+          setFormError(msg);
+          return;
+        }
+        setFormError(result.error ?? msg ?? 'تعذر تسجيل الدخول.');
+        return;
+      } finally {
+        setIsSubmitting(false);
+      }
     }
 
     setFormError(result.error ?? 'تعذر تسجيل الدخول.');

@@ -1,62 +1,305 @@
 {
   "entities": {
-    "UserProfile": {
-      "title": "UserProfile",
-      "description": "Authenticated user account profile and lifetime activation status stored privately per user.",
+    "Merchant": {
+      "title": "Merchant",
+      "description": "Isolated merchant account record created and managed by the developer, holding metadata and scalable ledger counters (never plaintext passwords).",
       "type": "object",
       "properties": {
-        "uid": {
+        "id": {
           "type": "string",
-          "description": "Firebase Auth UID of the account owner.",
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
-        "displayName": {
+        "authUid": {
           "type": "string",
-          "description": "Display name of the authenticated user.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
           "maxLength": 120
         },
-        "email": {
+        "phone": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 32
+        },
+        "normalizedPhone": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 32,
+          "pattern": "^[0-9+]+$"
+        },
+        "mastercardNumber": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "activationCode": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 40
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "createdByEmail": {
           "type": "string",
           "format": "email",
-          "description": "Verified email address of the authenticated user.",
           "maxLength": 200
         },
-        "photoURL": {
-          "type": "string",
-          "description": "Optional profile avatar URL.",
-          "maxLength": 500
+        "contactsCount": {
+          "type": "number"
         },
-        "role": {
-          "type": "string",
-          "enum": ["owner"],
-          "description": "Account role; strictly restricted to owner on self-registration."
-        },
-        "lifetimeActivated": {
-          "type": "boolean",
-          "description": "Whether lifetime edition is activated for this user."
+        "transactionsCount": {
+          "type": "number"
         },
         "createdAt": {
           "type": "string",
-          "format": "date-time",
-          "description": "Server creation timestamp."
+          "format": "date-time"
         },
         "updatedAt": {
           "type": "string",
-          "format": "date-time",
-          "description": "Server last update timestamp."
+          "format": "date-time"
+        },
+        "lastSyncedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "lastLoginAt": {
+          "type": "string",
+          "format": "date-time"
         }
       },
-      "required": ["uid", "displayName", "email", "role", "lifetimeActivated", "createdAt", "updatedAt"]
+      "required": [
+        "id",
+        "name",
+        "phone",
+        "normalizedPhone",
+        "mastercardNumber",
+        "activationCode",
+        "active",
+        "createdByEmail",
+        "contactsCount",
+        "transactionsCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Contact": {
+      "title": "Contact",
+      "description": "Customer or supplier record stored inside a merchant's isolated scalable subcollection.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "merchantId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "phone": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "category": {
+          "type": "string",
+          "enum": ["customer", "supplier", "personal", "other"]
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "creditLimit": {
+          "type": "number"
+        },
+        "clientCreatedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "clientUpdatedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "merchantId",
+        "name",
+        "phone",
+        "category",
+        "notes",
+        "clientCreatedAt",
+        "clientUpdatedAt",
+        "updatedAt"
+      ]
+    },
+    "Transaction": {
+      "title": "Transaction",
+      "description": "Debt or payment transaction stored inside a merchant's isolated scalable subcollection.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "merchantId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "contactId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "type": {
+          "type": "string",
+          "enum": ["debit", "credit"]
+        },
+        "amount": {
+          "type": "number"
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "date": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "dueDate": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "paymentMethod": {
+          "type": "string",
+          "enum": ["cash", "mastercard"]
+        },
+        "operationKind": {
+          "type": "string",
+          "enum": [
+            "for_you_debt",
+            "for_you_payment",
+            "on_you_debt",
+            "on_you_payment",
+            "for_you_installment",
+            "on_you_installment"
+          ]
+        },
+        "reference": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "clientCreatedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "clientUpdatedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "merchantId",
+        "contactId",
+        "type",
+        "amount",
+        "description",
+        "date",
+        "paymentMethod",
+        "clientCreatedAt",
+        "clientUpdatedAt",
+        "updatedAt"
+      ]
+    },
+    "MerchantMeta": {
+      "title": "MerchantMeta",
+      "description": "Merchant ledger settings document stored inside the merchant's meta subcollection.",
+      "type": "object",
+      "properties": {
+        "merchantId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "businessName": { "type": "string", "maxLength": 200 },
+        "ownerName": { "type": "string", "maxLength": 160 },
+        "businessPhone": { "type": "string", "maxLength": 40 },
+        "businessAddress": { "type": "string", "maxLength": 400 },
+        "currencyCode": { "type": "string", "maxLength": 16 },
+        "currencySymbol": { "type": "string", "maxLength": 16 },
+        "theme": { "type": "string", "enum": ["light", "dark"] },
+        "defaultDueDays": { "type": "number" },
+        "mastercardNumber": { "type": "string", "maxLength": 10 },
+        "reminderTemplate": { "type": "string", "maxLength": 2000 },
+        "smsReminderTemplate": { "type": "string", "maxLength": 1000 },
+        "dueReminderTemplate": { "type": "string", "maxLength": 2000 },
+        "smsDueReminderTemplate": { "type": "string", "maxLength": 1000 },
+        "paymentReceivedTemplate": { "type": "string", "maxLength": 2000 },
+        "smsPaymentReceivedTemplate": { "type": "string", "maxLength": 1000 },
+        "paymentSentTemplate": { "type": "string", "maxLength": 2000 },
+        "smsPaymentSentTemplate": { "type": "string", "maxLength": 1000 },
+        "newDebtOnYouTemplate": { "type": "string", "maxLength": 2000 },
+        "smsNewDebtOnYouTemplate": { "type": "string", "maxLength": 1000 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "merchantId",
+        "businessName",
+        "currencyCode",
+        "currencySymbol",
+        "theme",
+        "defaultDueDays",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
-    "/users/{userId}": {
-      "schema": {
-        "$ref": "#/entities/UserProfile"
-      },
-      "description": "Private user profile and Firebase Authentication record owned strictly by userId."
+    "/merchants/{merchantId}": {
+      "schema": { "$ref": "#/entities/Merchant" },
+      "description": "Developer-provisioned merchant account registry with isolated metadata and live record counters."
+    },
+    "/merchants/{merchantId}/contacts/{contactId}": {
+      "schema": { "$ref": "#/entities/Contact" },
+      "description": "Scalable subcollection holding unlimited customer and supplier records per merchant."
+    },
+    "/merchants/{merchantId}/transactions/{transactionId}": {
+      "schema": { "$ref": "#/entities/Transaction" },
+      "description": "Scalable subcollection holding unlimited debt and payment transactions per merchant."
+    },
+    "/merchants/{merchantId}/meta/{metaId}": {
+      "schema": { "$ref": "#/entities/MerchantMeta" },
+      "description": "Merchant ledger settings document (metaId = settings)."
     }
   }
 }

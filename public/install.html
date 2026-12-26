@@ -239,7 +239,8 @@
           return '';
         }
 
-        // Support optional ?apk=<url> or saved Developer APK URL from localStorage
+        // Support optional ?apk=<url>, saved Developer APK URL from localStorage, or default release URL
+        var DEFAULT_APK_URL = 'https://github.com/albsrym039-star/-/releases/download/latest/smart-debt-ledger.apk';
         var apkUrl = '';
         try {
           var params = new URLSearchParams(window.location.search);
@@ -252,6 +253,9 @@
             }
           }
         } catch (e) {}
+        if (!apkUrl) {
+          apkUrl = DEFAULT_APK_URL;
+        }
 
         if (apkUrl) {
           apkBtn.href = apkUrl;

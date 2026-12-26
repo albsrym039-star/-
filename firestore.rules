@@ -1,9 +1,322 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Cloud database storage disabled: deny all client reads and writes.
+    // Global default-deny safety net
     match /{document=**} {
       allow read, write: if false;
+    }
+
+    // ---------- Shared Primitives ----------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isDeveloper() {
+      return isSignedIn()
+        && request.auth.token.email == 'albsrym039@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function merchantDocPath(merchantId) {
+      return /databases/$(database)/documents/merchants/$(merchantId);
+    }
+
+    // Master Gate: enforces active tenant ownership synchronously for every subcollection operation
+    function isActiveMerchantOwner(merchantId) {
+      return isSignedIn()
+        && exists(merchantDocPath(merchantId))
+        && get(merchantDocPath(merchantId)).data.authUid == request.auth.uid
+        && get(merchantDocPath(merchantId)).data.active == true;
+    }
+
+    function canAccessMerchantData(merchantId) {
+      return isDeveloper() || isActiveMerchantOwner(merchantId);
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptionalNumber(data, field) {
+      return !(field in data) || (data[field] is number && data[field] >= 0 && data[field] <= 1000000000000);
+    }
+
+    // ---------- Validation Blueprints ----------
+    function isValidMerchant(data, merchantId) {
+      return data.keys().hasAll([
+          'id', 'name', 'phone', 'normalizedPhone', 'mastercardNumber',
+          'activationCode', 'active', 'createdByEmail',
+          'contactsCount', 'transactionsCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'authUid', 'name', 'phone', 'normalizedPhone', 'mastercardNumber',
+          'activationCode', 'active', 'createdByEmail',
+          'contactsCount', 'transactionsCount', 'createdAt', 'updatedAt',
+          'lastSyncedAt', 'lastLoginAt'
+        ])
+        && data.id == merchantId
+        && isValidId(data.id)
+        && (!('authUid' in data) || (data.authUid is string && data.authUid.size() >= 1 && data.authUid.size() <= 128 && data.authUid.matches('^[a-zA-Z0-9_\\-]+$')))
+        && data.name is string && data.name.size() <= 120
+        && data.phone is string && data.phone.size() >= 6 && data.phone.size() <= 32
+        && data.normalizedPhone is string && data.normalizedPhone.size() >= 6 && data.normalizedPhone.size() <= 32 && data.normalizedPhone.matches('^[0-9+]+$')
+        && data.mastercardNumber is string && data.mastercardNumber.size() <= 10
+        && data.activationCode is string && data.activationCode.size() >= 4 && data.activationCode.size() <= 40
+        && data.active is bool
+        && data.createdByEmail is string && data.createdByEmail.size() <= 200
+        && data.contactsCount is number && data.contactsCount >= 0 && data.contactsCount <= 10000000
+        && data.transactionsCount is number && data.transactionsCount >= 0 && data.transactionsCount <= 100000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && (!('lastSyncedAt' in data) || data.lastSyncedAt is timestamp)
+        && (!('lastLoginAt' in data) || data.lastLoginAt is timestamp);
+    }
+
+    function isValidContact(data, merchantId, contactId) {
+      return data.keys().hasAll([
+          'id', 'merchantId', 'name', 'phone', 'category', 'notes',
+          'clientCreatedAt', 'clientUpdatedAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'merchantId', 'name', 'phone', 'category', 'notes',
+          'creditLimit', 'clientCreatedAt', 'clientUpdatedAt', 'updatedAt'
+        ])
+        && data.id == contactId
+        && isValidId(data.id)
+        && data.merchantId == merchantId
+        && isValidId(data.merchantId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
+        && data.phone is string && data.phone.size() <= 40
+        && data.category in ['customer', 'supplier', 'personal', 'other']
+        && data.notes is string && data.notes.size() <= 2000
+        && isOptionalNumber(data, 'creditLimit')
+        && data.clientCreatedAt is string && data.clientCreatedAt.size() <= 64
+        && data.clientUpdatedAt is string && data.clientUpdatedAt.size() <= 64
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInstallmentMap(val) {
+      return val is map
+        && val.keys().hasAll(['planId', 'index', 'total'])
+        && val.keys().hasOnly(['planId', 'index', 'total'])
+        && val.planId is string && val.planId.size() >= 1 && val.planId.size() <= 128
+        && val.index is number && val.index >= 1 && val.index <= 1000
+        && val.total is number && val.total >= 1 && val.total <= 1000;
+    }
+
+    function isValidTransaction(data, merchantId, transactionId) {
+      return data.keys().hasAll([
+          'id', 'merchantId', 'contactId', 'type', 'amount', 'description',
+          'date', 'paymentMethod', 'clientCreatedAt', 'clientUpdatedAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'merchantId', 'contactId', 'type', 'amount', 'description',
+          'date', 'dueDate', 'paymentMethod', 'operationKind', 'installment',
+          'reference', 'notes', 'clientCreatedAt', 'clientUpdatedAt', 'updatedAt'
+        ])
+        && data.id == transactionId
+        && isValidId(data.id)
+        && data.merchantId == merchantId
+        && isValidId(data.merchantId)
+        && isValidId(data.contactId)
+        && data.type in ['debit', 'credit']
+        && data.amount is number && data.amount >= 0 && data.amount <= 1000000000000
+        && data.description is string && data.description.size() <= 1000
+        && data.date is string && data.date.size() <= 32
+        && isOptionalString(data, 'dueDate', 32)
+        && data.paymentMethod in ['cash', 'mastercard']
+        && (!('operationKind' in data) || data.operationKind in [
+          'for_you_debt', 'for_you_payment', 'on_you_debt',
+          'on_you_payment', 'for_you_installment', 'on_you_installment'
+        ])
+        && (!('installment' in data) || isValidInstallmentMap(data.installment))
+        && isOptionalString(data, 'reference', 200)
+        && isOptionalString(data, 'notes', 2000)
+        && data.clientCreatedAt is string && data.clientCreatedAt.size() <= 64
+        && data.clientUpdatedAt is string && data.clientUpdatedAt.size() <= 64
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMerchantMeta(data, merchantId) {
+      return data.keys().hasAll([
+          'merchantId', 'businessName', 'currencyCode', 'currencySymbol',
+          'theme', 'defaultDueDays', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'merchantId', 'businessName', 'ownerName', 'businessPhone', 'businessAddress',
+          'currencyCode', 'currencySymbol', 'theme', 'defaultDueDays', 'mastercardNumber',
+          'reminderTemplate', 'smsReminderTemplate', 'dueReminderTemplate',
+          'smsDueReminderTemplate', 'paymentReceivedTemplate', 'smsPaymentReceivedTemplate',
+          'paymentSentTemplate', 'smsPaymentSentTemplate', 'newDebtOnYouTemplate',
+          'smsNewDebtOnYouTemplate', 'updatedAt'
+        ])
+        && data.merchantId == merchantId
+        && isValidId(data.merchantId)
+        && data.businessName is string && data.businessName.size() <= 200
+        && isOptionalString(data, 'ownerName', 160)
+        && isOptionalString(data, 'businessPhone', 40)
+        && isOptionalString(data, 'businessAddress', 400)
+        && data.currencyCode is string && data.currencyCode.size() <= 16
+        && data.currencySymbol is string && data.currencySymbol.size() <= 16
+        && data.theme in ['light', 'dark']
+        && data.defaultDueDays is number && data.defaultDueDays >= 0 && data.defaultDueDays <= 3650
+        && isOptionalString(data, 'mastercardNumber', 10)
+        && isOptionalString(data, 'reminderTemplate', 2000)
+        && isOptionalString(data, 'smsReminderTemplate', 1000)
+        && isOptionalString(data, 'dueReminderTemplate', 2000)
+        && isOptionalString(data, 'smsDueReminderTemplate', 1000)
+        && isOptionalString(data, 'paymentReceivedTemplate', 2000)
+        && isOptionalString(data, 'smsPaymentReceivedTemplate', 1000)
+        && isOptionalString(data, 'paymentSentTemplate', 2000)
+        && isOptionalString(data, 'smsPaymentSentTemplate', 1000)
+        && isOptionalString(data, 'newDebtOnYouTemplate', 2000)
+        && isOptionalString(data, 'smsNewDebtOnYouTemplate', 1000)
+        && data.updatedAt is timestamp;
+    }
+
+    // ---------- /merchants/{merchantId} ----------
+    match /merchants/{merchantId} {
+      allow get: if isValidId(merchantId)
+        && isSignedIn()
+        && (isDeveloper() || existing().authUid == request.auth.uid);
+
+      // Query Enforcer: developer lists all; merchants can only query their own authUid doc
+      allow list: if isSignedIn()
+        && (isDeveloper() || existing().authUid == request.auth.uid);
+
+      // Only verified developer can provision new merchant databases
+      allow create: if isDeveloper()
+        && isValidId(merchantId)
+        && isValidMerchant(incoming(), merchantId)
+        && incoming().createdByEmail == request.auth.token.email
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      // Tiered updates: Developer manages full profile; active merchant owner updates sync counters & timestamps only
+      allow update: if isSignedIn()
+        && isValidId(merchantId)
+        && isValidMerchant(incoming(), merchantId)
+        && incoming().id == existing().id
+        && incoming().createdByEmail == existing().createdByEmail
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isDeveloper() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'authUid', 'name', 'phone', 'normalizedPhone', 'mastercardNumber',
+            'activationCode', 'active', 'contactsCount', 'transactionsCount',
+            'updatedAt', 'lastSyncedAt'
+          ]))
+          ||
+          (existing().authUid == request.auth.uid
+            && existing().active == true
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'contactsCount', 'transactionsCount', 'updatedAt', 'lastSyncedAt', 'lastLoginAt'
+            ])
+            && (!incoming().diff(existing()).affectedKeys().hasAny(['lastSyncedAt']) || incoming().lastSyncedAt == request.time)
+            && (!incoming().diff(existing()).affectedKeys().hasAny(['lastLoginAt']) || incoming().lastLoginAt == request.time))
+        );
+
+      allow delete: if isDeveloper() && isValidId(merchantId);
+
+      // ---------- Scalable Contacts Subcollection ----------
+      match /contacts/{contactId} {
+        allow get: if isValidId(merchantId) && isValidId(contactId) && canAccessMerchantData(merchantId);
+        allow list: if isValidId(merchantId) && canAccessMerchantData(merchantId);
+
+        allow create: if isSignedIn()
+          && isValidId(merchantId)
+          && isValidId(contactId)
+          && isValidContact(incoming(), merchantId, contactId)
+          && incoming().updatedAt == request.time
+          && canAccessMerchantData(merchantId);
+
+        allow update: if isSignedIn()
+          && isValidId(merchantId)
+          && isValidId(contactId)
+          && isValidContact(incoming(), merchantId, contactId)
+          && incoming().id == existing().id
+          && incoming().merchantId == existing().merchantId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'phone', 'category', 'notes', 'creditLimit',
+            'clientCreatedAt', 'clientUpdatedAt', 'updatedAt'
+          ])
+          && canAccessMerchantData(merchantId);
+
+        allow delete: if isValidId(merchantId) && isValidId(contactId) && canAccessMerchantData(merchantId);
+      }
+
+      // ---------- Scalable Transactions Subcollection ----------
+      match /transactions/{transactionId} {
+        allow get: if isValidId(merchantId) && isValidId(transactionId) && canAccessMerchantData(merchantId);
+        allow list: if isValidId(merchantId) && canAccessMerchantData(merchantId);
+
+        allow create: if isSignedIn()
+          && isValidId(merchantId)
+          && isValidId(transactionId)
+          && isValidTransaction(incoming(), merchantId, transactionId)
+          && incoming().updatedAt == request.time
+          && canAccessMerchantData(merchantId);
+
+        allow update: if isSignedIn()
+          && isValidId(merchantId)
+          && isValidId(transactionId)
+          && isValidTransaction(incoming(), merchantId, transactionId)
+          && incoming().id == existing().id
+          && incoming().merchantId == existing().merchantId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'contactId', 'type', 'amount', 'description', 'date', 'dueDate',
+            'paymentMethod', 'operationKind', 'installment', 'reference',
+            'notes', 'clientCreatedAt', 'clientUpdatedAt', 'updatedAt'
+          ])
+          && canAccessMerchantData(merchantId);
+
+        allow delete: if isValidId(merchantId) && isValidId(transactionId) && canAccessMerchantData(merchantId);
+      }
+
+      // ---------- Merchant Settings Subcollection ----------
+      match /meta/{metaId} {
+        allow get: if isValidId(merchantId) && isValidId(metaId) && canAccessMerchantData(merchantId);
+        allow list: if false;
+
+        allow create: if isSignedIn()
+          && isValidId(merchantId)
+          && metaId == 'settings'
+          && isValidMerchantMeta(incoming(), merchantId)
+          && incoming().updatedAt == request.time
+          && canAccessMerchantData(merchantId);
+
+        allow update: if isSignedIn()
+          && isValidId(merchantId)
+          && metaId == 'settings'
+          && isValidMerchantMeta(incoming(), merchantId)
+          && incoming().merchantId == existing().merchantId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'businessName', 'ownerName', 'businessPhone', 'businessAddress',
+            'currencyCode', 'currencySymbol', 'theme', 'defaultDueDays', 'mastercardNumber',
+            'reminderTemplate', 'smsReminderTemplate', 'dueReminderTemplate',
+            'smsDueReminderTemplate', 'paymentReceivedTemplate', 'smsPaymentReceivedTemplate',
+            'paymentSentTemplate', 'smsPaymentSentTemplate', 'newDebtOnYouTemplate',
+            'smsNewDebtOnYouTemplate', 'updatedAt'
+          ])
+          && canAccessMerchantData(merchantId);
+
+        allow delete: if isDeveloper() && isValidId(merchantId) && isValidId(metaId);
+      }
     }
   }
 }

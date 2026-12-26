@@ -21,6 +21,11 @@ export interface MerchantAccount {
   active: boolean;
   createdAt: string;
   lastLoginAt: string | null;
+  cloudSynced?: boolean;
+  authUid?: string;
+  contactsCount?: number;
+  transactionsCount?: number;
+  lastSyncedAt?: string | null;
 }
 
 export type WhatsAppChannelKind = 'whatsapp' | 'whatsapp_business' | 'whatsapp_web';
@@ -57,6 +62,8 @@ export interface AppAuthState {
 
 const APP_AUTH_STORAGE_KEY = 'smart_debt_auth_v1';
 export const DEVELOPER_BRAND_NAME = 'المطور للبرمجيات';
+export const DEFAULT_APK_DOWNLOAD_URL =
+  'https://github.com/albsrym039-star/-/releases/download/latest/smart-debt-ledger.apk';
 
 function randomSegment(length: number): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -119,6 +126,12 @@ function sanitizeMerchants(raw: unknown): MerchantAccount[] {
           ? obj.createdAt
           : new Date().toISOString(),
       lastLoginAt: typeof obj.lastLoginAt === 'string' ? obj.lastLoginAt : null,
+      cloudSynced: typeof obj.cloudSynced === 'boolean' ? obj.cloudSynced : undefined,
+      authUid: typeof obj.authUid === 'string' && obj.authUid.trim() ? obj.authUid.trim() : undefined,
+      contactsCount: typeof obj.contactsCount === 'number' ? obj.contactsCount : undefined,
+      transactionsCount:
+        typeof obj.transactionsCount === 'number' ? obj.transactionsCount : undefined,
+      lastSyncedAt: typeof obj.lastSyncedAt === 'string' ? obj.lastSyncedAt : null,
     });
   }
   return list;
@@ -208,7 +221,7 @@ function createDefaultAuthState(): AppAuthState {
     activeMerchantId: null,
     merchants: [],
     whatsappChannels: createDefaultWhatsAppChannels(),
-    apkDownloadUrl: '',
+    apkDownloadUrl: DEFAULT_APK_DOWNLOAD_URL,
     lifetimeActivated: false,
     lifetimeCode: generateLifetimeCode(),
     registeredAt: null,
@@ -272,7 +285,8 @@ export function loadAppAuthState(): AppAuthState {
       merchants,
       whatsappChannels: sanitizeWhatsAppChannels(parsed.whatsappChannels),
       apkDownloadUrl:
-        typeof parsed.apkDownloadUrl === 'string' ? sanitizeApkUrl(parsed.apkDownloadUrl) : '',
+        (typeof parsed.apkDownloadUrl === 'string' && sanitizeApkUrl(parsed.apkDownloadUrl)) ||
+        DEFAULT_APK_DOWNLOAD_URL,
       lifetimeActivated: Boolean(parsed.lifetimeActivated),
       lifetimeCode:
         typeof parsed.lifetimeCode === 'string' && parsed.lifetimeCode.trim().length > 0
@@ -332,7 +346,7 @@ export function loginWithCredentials(
         error: `هذا الحساب موقوف مؤقتاً. يرجى التواصل مع ${DEVELOPER_BRAND_NAME} لإعادة التفعيل.`,
       };
     }
-    if (password !== matchedMerchant.password) {
+    if (matchedMerchant.password === '••••••••' || password !== matchedMerchant.password) {
       return {
         ok: false,
         state: current,
@@ -845,6 +859,142 @@ export function regenerateMerchantCode(current: AppAuthState, id: string): AppAu
   };
   saveAppAuthState(next);
   return next;
+}
+
+export function updateMerchantCloudMeta(
+  current: AppAuthState,
+  id: string,
+  patch: Partial<
+    Pick<MerchantAccount, 'cloudSynced' | 'authUid' | 'contactsCount' | 'transactionsCount' | 'lastSyncedAt' | 'lastLoginAt' | 'active'>
+  >,
+): AppAuthState {
+  const next: AppAuthState = {
+    ...current,
+    merchants: current.merchants.map((m) =>
+      m.id === id ? { ...m, ...patch } : m,
+    ),
+  };
+  saveAppAuthState(next);
+  return next;
+}
+
+export function mergeCloudMerchantsIntoAuthState(
+  current: AppAuthState,
+  cloudRecords: {
+    id: string;
+    authUid?: string;
+    name: string;
+    phone: string;
+    mastercardNumber: string;
+    activationCode: string;
+    active: boolean;
+    contactsCount: number;
+    transactionsCount: number;
+    createdAt: string;
+    lastSyncedAt: string | null;
+    lastLoginAt: string | null;
+  }[],
+): AppAuthState {
+  const localById = new Map(current.merchants.map((m) => [m.id, m]));
+  const updatedMerchants = current.merchants.map((local) => {
+    const cloud = cloudRecords.find((c) => c.id === local.id);
+    if (!cloud) return local;
+    return {
+      ...local,
+      name: cloud.name || local.name,
+      mastercardNumber: cloud.mastercardNumber || local.mastercardNumber,
+      activationCode: cloud.activationCode || local.activationCode,
+      active: cloud.active,
+      cloudSynced: true,
+      authUid: cloud.authUid ?? local.authUid,
+      contactsCount: cloud.contactsCount,
+      transactionsCount: cloud.transactionsCount,
+      lastSyncedAt: cloud.lastSyncedAt ?? local.lastSyncedAt ?? null,
+      lastLoginAt: cloud.lastLoginAt ?? local.lastLoginAt,
+    };
+  });
+  // Keep remote-only records if present so developer sees their stats across devices
+  for (const cloud of cloudRecords) {
+    if (!localById.has(cloud.id)) {
+      updatedMerchants.push({
+        id: cloud.id,
+        name: cloud.name,
+        phone: cloud.phone,
+        password: '••••••••',
+        mastercardNumber: cloud.mastercardNumber,
+        activationCode: cloud.activationCode,
+        active: cloud.active,
+        createdAt: cloud.createdAt,
+        lastLoginAt: cloud.lastLoginAt,
+        cloudSynced: true,
+        authUid: cloud.authUid,
+        contactsCount: cloud.contactsCount,
+        transactionsCount: cloud.transactionsCount,
+        lastSyncedAt: cloud.lastSyncedAt,
+      });
+    }
+  }
+  const next: AppAuthState = {
+    ...current,
+    merchants: updatedMerchants,
+  };
+  saveAppAuthState(next);
+  return next;
+}
+
+export function upsertMerchantFromCloudLogin(
+  current: AppAuthState,
+  cloud: {
+    id: string;
+    authUid?: string;
+    name: string;
+    phone: string;
+    mastercardNumber: string;
+    activationCode: string;
+    active: boolean;
+    contactsCount: number;
+    transactionsCount: number;
+    createdAt: string;
+    lastSyncedAt: string | null;
+  },
+  password: string,
+): { state: AppAuthState; merchant: MerchantAccount } {
+  const now = new Date().toISOString();
+  const normalizedInput = normalizePhone(cloud.phone);
+  const existing = current.merchants.find(
+    (m) => m.id === cloud.id || normalizePhone(m.phone) === normalizedInput,
+  );
+  const merchant: MerchantAccount = {
+    id: cloud.id,
+    name: cloud.name,
+    phone: cloud.phone,
+    password,
+    mastercardNumber: cloud.mastercardNumber,
+    activationCode: cloud.activationCode,
+    active: cloud.active,
+    createdAt: cloud.createdAt,
+    lastLoginAt: now,
+    cloudSynced: true,
+    authUid: cloud.authUid,
+    contactsCount: cloud.contactsCount,
+    transactionsCount: cloud.transactionsCount,
+    lastSyncedAt: cloud.lastSyncedAt,
+  };
+  const nextMerchants = existing
+    ? current.merchants.map((m) => (m.id === existing.id ? merchant : m))
+    : [merchant, ...current.merchants];
+  const next: AppAuthState = {
+    ...current,
+    merchants: nextMerchants,
+    rememberedPhone: cloud.phone,
+    rememberedPassword: password,
+    loggedIn: true,
+    sessionRole: 'merchant',
+    activeMerchantId: merchant.id,
+    lastLoginAt: now,
+  };
+  saveAppAuthState(next);
+  return { state: next, merchant };
 }
 
 export function buildMerchantWhatsAppMessage(

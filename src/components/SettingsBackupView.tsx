@@ -35,9 +35,7 @@ import {
   DEFAULT_PAYMENT_SENT_TEMPLATE,
   DEFAULT_REMINDER_TEMPLATE,
 } from '../lib/sampleData';
-import { CloudSyncCard, type CloudSyncUIState } from './CloudSyncCard';
 import { LifetimeActivationCard } from './LifetimeActivationCard';
-import { AUTO_SYNC_INTERVAL_SECONDS } from '../lib/googleDriveSync';
 import type { AppAuthState, DeveloperSecretPayload } from '../lib/appAuth';
 import type { HandledErrorEvent, SystemHealthReport } from '../lib/systemHealth';
 
@@ -47,13 +45,6 @@ interface SettingsBackupViewProps {
   healthReport: SystemHealthReport | null;
   handledErrors: HandledErrorEvent[];
   snapshots: RecoverySnapshot[];
-  cloud: CloudSyncUIState;
-  onCloudConnect: () => void;
-  onCloudDisconnect: () => void;
-  onCloudToggleAutoSync: (enabled: boolean) => void;
-  onCloudSyncNow: () => void;
-  onCloudRequestRestore: () => void;
-  onCloudConfirmInitialUpload: () => void;
   onSaveSettings: (next: LedgerSettings) => void;
   onCreateSnapshot: (reason: string) => void;
   onRestoreSnapshot: (snap: RecoverySnapshot) => void;
@@ -79,13 +70,6 @@ export function SettingsBackupView({
   healthReport,
   handledErrors,
   snapshots,
-  cloud,
-  onCloudConnect,
-  onCloudDisconnect,
-  onCloudToggleAutoSync,
-  onCloudSyncNow,
-  onCloudRequestRestore,
-  onCloudConfirmInitialUpload,
   onSaveSettings,
   onCreateSnapshot,
   onRestoreSnapshot,
@@ -295,17 +279,6 @@ export function SettingsBackupView({
         </p>
       </div>
 
-      {/* Real-time Google Drive Cloud Sync (every 40s) */}
-      <CloudSyncCard
-        cloud={cloud}
-        onConnect={onCloudConnect}
-        onDisconnect={onCloudDisconnect}
-        onToggleAutoSync={onCloudToggleAutoSync}
-        onSyncNow={onCloudSyncNow}
-        onRequestRestore={onCloudRequestRestore}
-        onConfirmInitialUpload={onCloudConfirmInitialUpload}
-      />
-
       {/* Lifetime license activation & WhatsApp delivery */}
       <LifetimeActivationCard
         authState={authState}
@@ -514,11 +487,10 @@ export function SettingsBackupView({
           <ShieldCheck className="w-4 h-4 text-gold-700 dark:text-gold-400 mt-0.5 shrink-0" />
           <p className="text-slate-600 dark:text-[#b4c0ce] leading-relaxed">
             <strong className="font-semibold text-navy-900 dark:text-[#f4f1e8]">
-              حماية هجينة محلية + سحابية:{' '}
+              حماية محلية متعددة الطبقات:{' '}
             </strong>
             تُحفظ عملياتك فوراً على جهازك عبر قاعدة بيانات IndexedDB المفهرسة مع نقاط استعادة تلقائية،
-            ويمكنك تفعيل النسخ الاحتياطي السحابي عبر Google Drive أعلاه لتحديث نسختك تلقائياً كل{' '}
-            {AUTO_SYNC_INTERVAL_SECONDS} ثانية واستعادتها على أي جهاز.
+            ويمكنك تنزيل نسخة احتياطية بصيغة PDF أو ملف ZIP لكشوفات العملاء واستعادتها في أي وقت.
           </p>
         </div>
 

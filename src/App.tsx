@@ -2,8 +2,6 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import type { User } from 'firebase/auth';
 import {
   BarChart3,
-  Cloud,
-  CloudOff,
   LayoutDashboard,
   Loader2,
   LogOut,
@@ -116,6 +114,7 @@ import {
   loadAppAuthState,
   logoutApp,
   migrateLegacyDeveloperAuth,
+  updateMerchantCloudMeta,
   type AppAuthState,
   type DeveloperSecretPayload,
 } from './lib/appAuth';
@@ -128,32 +127,20 @@ import {
 } from './lib/securityLock';
 import {
   isDeveloperFirebaseUser,
+  merchantDb,
   signOutDeveloperFirebase,
-  signOutFirebase,
+  signOutMerchantFirebase,
   subscribeToFirebaseAuth,
+  subscribeToMerchantFirebaseAuth,
+  testFirestoreConnection,
 } from './lib/firebase';
-import type { CloudSyncUIState } from './components/CloudSyncCard';
 import {
-  clearDriveAccessToken,
-  initGoogleDriveAuth,
-  signInWithGoogleDrive,
-  signOutGoogleDrive,
-} from './lib/googleAuth';
-import {
-  AUTO_SYNC_INTERVAL_SECONDS,
-  computeDatabaseFingerprint,
-  downloadBackupFromDrive,
-  DriveAuthError,
-  findLatestClientsZipOnDrive,
-  findLatestDriveBackup,
-  getDriveBackupFileName,
-  uploadBackupToDrive,
-  uploadClientsZipToDrive,
-  type CloudSyncStatus,
-  type DriveBackupMeta,
-} from './lib/googleDriveSync';
+  isPermissionDeniedError,
+  loadMerchantLedgerFromFirestore,
+  mergeCloudLedgerIntoLocal,
+  syncMerchantLedgerDiffToFirestore,
+} from './lib/merchantCloudDb';
 
-const AUTO_SYNC_PREF_KEY = 'smart_debt_drive_autosync_v1';
 const LOGIN_THEME_PREF_KEY = 'smart_debt_login_theme_v1';
 
 type IdleWindow = Window & {
@@ -170,28 +157,14 @@ function ViewLoadingFallback() {
   );
 }
 
-function getScopedAutoSyncPrefKey(scopeKey: string): string {
-  return `${AUTO_SYNC_PREF_KEY}__${scopeKey}`;
-}
-
-function readAutoSyncPref(scopeKey: string): boolean {
-  try {
-    const saved = window.localStorage.getItem(getScopedAutoSyncPrefKey(scopeKey));
-    if (saved !== null) return saved === '1';
-    if (scopeKey === 'developer' || scopeKey === 'primary') {
-      const legacy = window.localStorage.getItem(AUTO_SYNC_PREF_KEY);
-      return legacy === null ? true : legacy === '1';
-    }
-    return true;
-  } catch {
-    return true;
-  }
-}
-
 export default function App() {
   const [authState, setAuthState] = useState<AppAuthState>(() => loadAppAuthState());
   const [devSession, setDevSession] = useState<DeveloperSecretPayload | null>(null);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [merchantFirebaseUser, setMerchantFirebaseUser] = useState<User | null>(null);
+  const [merchantCloudStatus, setMerchantCloudStatus] = useState<
+    'idle' | 'syncing' | 'synced' | 'offline' | 'error'
+  >('idle');
   const [firebaseAuthReady, setFirebaseAuthReady] = useState(false);
 
   // Automatically encrypt legacy plaintext developer credentials on startup.
@@ -302,59 +275,28 @@ export default function App() {
 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
-  // Google Drive cloud sync state (access token is kept strictly in memory)
-  const [cloudUser, setCloudUser] = useState<User | null>(null);
-  const [cloudToken, setCloudToken] = useState<string | null>(null);
-  const [cloudStatus, setCloudStatus] = useState<CloudSyncStatus>('disconnected');
-  const [cloudRemoteMeta, setCloudRemoteMeta] = useState<DriveBackupMeta | null>(null);
-  const [awaitingInitialChoice, setAwaitingInitialChoice] = useState(false);
-  const [cloudLastSyncedAt, setCloudLastSyncedAt] = useState<string | null>(null);
-  const [lastUploadedFingerprint, setLastUploadedFingerprint] = useState<string | null>(null);
-  const [autoSyncEnabled, setAutoSyncEnabled] = useState<boolean>(() =>
-    readAutoSyncPref(activeScopeKey),
-  );
-  const [nextSyncSeconds, setNextSyncSeconds] = useState(AUTO_SYNC_INTERVAL_SECONDS);
-  const [cloudError, setCloudError] = useState<string | null>(null);
-  const [isSigningInCloud, setIsSigningInCloud] = useState(false);
-  const [isRestoringCloud, setIsRestoringCloud] = useState(false);
-
   const databaseRef = useRef<LedgerDatabase | null>(null);
   const activeScopeRef = useRef(activeScopeKey);
   const activePageRef = useRef<ActivePage>(activePage);
   const prevScopeRef = useRef<string | null>(null);
-  const cloudTokenRef = useRef<string | null>(null);
-  const cloudFileIdRef = useRef<string | null>(null);
-  const isSyncingRef = useRef(false);
-  const lastUploadedFingerprintRef = useRef<string | null>(null);
-  const countdownRef = useRef(AUTO_SYNC_INTERVAL_SECONDS);
-  const nextSyncAtRef = useRef(Date.now() + AUTO_SYNC_INTERVAL_SECONDS * 1000);
   const zipRefreshTimerRef = useRef<number | null>(null);
   const zipIdleHandleRef = useRef<number | null>(null);
   const isGeneratingZipBgRef = useRef(false);
-  const cloudZipFileIdRef = useRef<string | null>(null);
-  const isUploadingZipRef = useRef(false);
   const toastTimersRef = useRef<Set<number>>(new Set());
-  const lastFlushAtRef = useRef(0);
-  const forceConsentOnReconnectRef = useRef(false);
+  const lastCloudSnapshotRef = useRef<LedgerDatabase | null>(null);
+  const cloudSyncTimerRef = useRef<number | null>(null);
+  const hydratedCloudKeyRef = useRef<string | null>(null);
+  const activeMerchantRef = useRef(activeMerchant);
+  const merchantFirebaseUserRef = useRef(merchantFirebaseUser);
 
   activeScopeRef.current = activeScopeKey;
   activePageRef.current = activePage;
+  activeMerchantRef.current = activeMerchant;
+  merchantFirebaseUserRef.current = merchantFirebaseUser;
 
   useEffect(() => {
     databaseRef.current = database;
   }, [database]);
-
-  useEffect(() => {
-    cloudTokenRef.current = cloudToken;
-  }, [cloudToken]);
-
-  useEffect(() => {
-    cloudFileIdRef.current = cloudRemoteMeta?.id ?? null;
-  }, [cloudRemoteMeta]);
-
-  useEffect(() => {
-    lastUploadedFingerprintRef.current = lastUploadedFingerprint;
-  }, [lastUploadedFingerprint]);
 
   useEffect(() => {
     const timers = toastTimersRef.current;
@@ -382,24 +324,6 @@ export default function App() {
     if (activeScopeRef.current === targetScope) {
       setDiagnostics(diag);
     }
-  }, []);
-
-  const resetCloudSessionInMemory = useCallback((clearToken = false) => {
-    if (clearToken) {
-      clearDriveAccessToken();
-      setCloudToken(null);
-      cloudTokenRef.current = null;
-      setCloudStatus('disconnected');
-    }
-    setCloudRemoteMeta(null);
-    cloudFileIdRef.current = null;
-    cloudZipFileIdRef.current = null;
-    setAwaitingInitialChoice(false);
-    setCloudLastSyncedAt(null);
-    setLastUploadedFingerprint(null);
-    lastUploadedFingerprintRef.current = null;
-    setCloudError(null);
-    forceConsentOnReconnectRef.current = false;
   }, []);
 
   const resetWorkspaceUiState = useCallback(() => {
@@ -433,7 +357,6 @@ export default function App() {
       if (prevScopeRef.current !== null) {
         prevScopeRef.current = null;
         resetWorkspaceUiState();
-        resetCloudSessionInMemory(true);
       }
       setDatabase(null);
       databaseRef.current = null;
@@ -447,7 +370,6 @@ export default function App() {
     const scope = activeScopeKey;
     if (prevScopeRef.current !== null && prevScopeRef.current !== scope) {
       resetWorkspaceUiState();
-      resetCloudSessionInMemory(true);
     }
     prevScopeRef.current = scope;
 
@@ -460,7 +382,6 @@ export default function App() {
     setDiagnostics(null);
     setHealthReport(loadLastHealthReport(scope));
     setClientsZipMeta(loadClientsZipMeta(scope));
-    setAutoSyncEnabled(readAutoSyncPref(scope));
 
     const oldestMerchantId =
       authState.merchants.length > 0
@@ -662,7 +583,6 @@ export default function App() {
     isAuthenticated,
     pushToast,
     refreshDiagnostics,
-    resetCloudSessionInMemory,
     resetWorkspaceUiState,
   ]);
 
@@ -680,44 +600,6 @@ export default function App() {
   useEffect(() => {
     document.documentElement.classList.toggle('dark', currentTheme === 'dark');
   }, [currentTheme]);
-
-  const uploadZipToDriveQuietly = useCallback(
-    async (zipBlob: Blob, scope?: string): Promise<boolean> => {
-      const targetScope = scope ?? activeScopeRef.current;
-      const token = cloudTokenRef.current;
-      if (!token || !navigator.onLine || isUploadingZipRef.current) return false;
-      isUploadingZipRef.current = true;
-      try {
-        const meta = await uploadClientsZipToDrive(
-          token,
-          zipBlob,
-          cloudZipFileIdRef.current,
-          targetScope,
-        );
-        if (cloudTokenRef.current !== token || activeScopeRef.current !== targetScope) {
-          return false;
-        }
-        cloudZipFileIdRef.current = meta.id;
-        return true;
-      } catch (err) {
-        if (cloudTokenRef.current !== token || activeScopeRef.current !== targetScope) {
-          return false;
-        }
-        if (err instanceof DriveAuthError) {
-          forceConsentOnReconnectRef.current = err.needsConsent;
-          clearDriveAccessToken();
-          setCloudToken(null);
-          cloudTokenRef.current = null;
-          setCloudStatus('needs_reauth');
-          setCloudError(err.message);
-        }
-        return false;
-      } finally {
-        isUploadingZipRef.current = false;
-      }
-    },
-    [],
-  );
 
   const scheduleClientsZipRefresh = useCallback(
     (db: LedgerDatabase, scope?: string) => {
@@ -739,12 +621,9 @@ export default function App() {
           isGeneratingZipBgRef.current = true;
           void import('./lib/clientsZipBackup')
             .then(({ generateClientsPdfZip }) => generateClientsPdfZip(db, targetScope))
-            .then(async ({ blob, meta }) => {
+            .then(({ meta }) => {
               if (activeScopeRef.current !== targetScope) return;
               setClientsZipMeta(meta);
-              if (cloudTokenRef.current && navigator.onLine && !awaitingInitialChoice) {
-                await uploadZipToDriveQuietly(blob, targetScope);
-              }
             })
             .catch(() => {
               // keep quiet on automatic background refresh
@@ -760,7 +639,7 @@ export default function App() {
         }
       }, 8000);
     },
-    [awaitingInitialChoice, uploadZipToDriveQuietly],
+    [],
   );
 
   useEffect(() => {
@@ -801,16 +680,11 @@ export default function App() {
         if (activeScopeRef.current !== scope) return;
         setClientsZipMeta(meta);
         triggerZipDownload(blob, filename);
-        const uploadedToDrive = await uploadZipToDriveQuietly(blob, scope);
         pushToast(
           'success',
-          uploadedToDrive
-            ? meta.contactsCount > 0
-              ? `تم تنزيل ملف ZIP (${meta.contactsCount} عميل) وحفظه على Google Drive بنجاح.`
-              : 'تم تنزيل ملف ZIP وحفظه على Google Drive بنجاح.'
-            : meta.contactsCount > 0
-              ? `تم تحديث وتنزيل ملف ZIP يحتوي على ${meta.contactsCount} ملف PDF للعملاء.`
-              : 'تم إنشاء وتنزيل ملف ZIP الاحتياطي.',
+          meta.contactsCount > 0
+            ? `تم تحديث وتنزيل ملف ZIP يحتوي على ${meta.contactsCount} ملف PDF للعملاء.`
+            : 'تم إنشاء وتنزيل ملف ZIP الاحتياطي.',
         );
       } catch {
         pushToast('error', 'تعذر إنشاء الملف المضغوط حالياً. يرجى المحاولة مرة أخرى.');
@@ -818,7 +692,49 @@ export default function App() {
         setIsExportingClientsZip(false);
       }
     })();
-  }, [database, isExportingClientsZip, pushToast, uploadZipToDriveQuietly]);
+  }, [database, isExportingClientsZip, pushToast]);
+
+  const scheduleMerchantCloudSync = useCallback(
+    (nextDb: LedgerDatabase, targetScope: string) => {
+      const mUser = merchantFirebaseUserRef.current;
+      const merchant = activeMerchantRef.current;
+      if (!mUser || !merchant || merchant.id !== targetScope) return;
+      if (cloudSyncTimerRef.current !== null) {
+        window.clearTimeout(cloudSyncTimerRef.current);
+      }
+      cloudSyncTimerRef.current = window.setTimeout(() => {
+        cloudSyncTimerRef.current = null;
+        if (activeScopeRef.current !== targetScope || !merchantFirebaseUserRef.current) return;
+        setMerchantCloudStatus('syncing');
+        const prevSnapshot = lastCloudSnapshotRef.current;
+        void syncMerchantLedgerDiffToFirestore(targetScope, prevSnapshot, nextDb, merchantDb)
+          .then(({ wroteCount }) => {
+            if (activeScopeRef.current !== targetScope) return;
+            lastCloudSnapshotRef.current = nextDb;
+            setMerchantCloudStatus('synced');
+            if (wroteCount > 0) {
+              setAuthState((prev) =>
+                updateMerchantCloudMeta(prev, targetScope, {
+                  cloudSynced: true,
+                  contactsCount: nextDb.contacts.length,
+                  transactionsCount: nextDb.transactions.length,
+                  lastSyncedAt: new Date().toISOString(),
+                }),
+              );
+            }
+          })
+          .catch((error) => {
+            if (activeScopeRef.current !== targetScope) return;
+            if (isPermissionDeniedError(error)) {
+              setMerchantCloudStatus('error');
+            } else {
+              setMerchantCloudStatus('offline');
+            }
+          });
+      }, 1500);
+    },
+    [],
+  );
 
   const persistDatabase = useCallback(
     async (next: LedgerDatabase, explicitScope?: string) => {
@@ -836,13 +752,14 @@ export default function App() {
           await refreshDiagnostics(updated, targetScope);
         }
         scheduleClientsZipRefresh(updated, targetScope);
+        scheduleMerchantCloudSync(updated, targetScope);
       } catch (err) {
         recordHandledError('storage', err);
         setHandledErrors(loadHandledErrors());
         pushToast('error', 'تعذر حفظ التعديلات على التخزين المحلي. يرجى التحقق من المساحة المتاحة.');
       }
     },
-    [pushToast, refreshDiagnostics, scheduleClientsZipRefresh],
+    [pushToast, refreshDiagnostics, scheduleClientsZipRefresh, scheduleMerchantCloudSync],
   );
 
   // Only the allowlisted Firebase account may open the developer workspace.
@@ -862,534 +779,108 @@ export default function App() {
     return unsubscribe;
   }, [pushToast]);
 
-  // Initialize Google Drive auth listener
+  // Independent Firebase Auth listener for merchant scalable Firestore sessions.
   useEffect(() => {
-    const unsubscribe = initGoogleDriveAuth(
-      (user, accessToken) => {
-        setCloudUser(user);
-        setCloudToken(accessToken);
-      },
-      (userWithoutToken) => {
-        setCloudToken(null);
-        setCloudRemoteMeta(null);
-        setAwaitingInitialChoice(false);
-        if (userWithoutToken) {
-          setCloudUser(userWithoutToken);
-          setCloudStatus('needs_reauth');
-        } else {
-          setCloudUser(null);
-          setCloudStatus('disconnected');
-        }
-      },
-    );
-    return unsubscribe;
+    return subscribeToMerchantFirebaseAuth((user) => {
+      setMerchantFirebaseUser(user);
+      if (!user) {
+        hydratedCloudKeyRef.current = null;
+        lastCloudSnapshotRef.current = null;
+        setMerchantCloudStatus('idle');
+      }
+    });
   }, []);
 
-  // Track browser online/offline state for cloud sync
+  // Validate Firestore connectivity once on startup.
   useEffect(() => {
-    const handleOnline = () => {
-      if (cloudTokenRef.current) {
-        setCloudStatus((prev) => (prev === 'offline' ? 'synced' : prev));
+    void testFirestoreConnection().then((status) => {
+      if (status === 'offline') {
+        setMerchantCloudStatus('offline');
       }
-    };
-    const handleOffline = () => {
-      if (cloudTokenRef.current) {
-        setCloudStatus('offline');
-      }
-    };
-    window.addEventListener('online', handleOnline);
-    window.addEventListener('offline', handleOffline);
+    });
+  }, []);
+
+  // Clean up any pending debounced cloud sync timer on unmount.
+  useEffect(() => {
     return () => {
-      window.removeEventListener('online', handleOnline);
-      window.removeEventListener('offline', handleOffline);
+      if (cloudSyncTimerRef.current !== null) {
+        window.clearTimeout(cloudSyncTimerRef.current);
+      }
     };
   }, []);
 
-  const performCloudUpload = useCallback(
-    async (force: boolean) => {
-      const token = cloudTokenRef.current;
-      const currentDb = databaseRef.current;
-      if (!token || !currentDb || isSyncingRef.current) return;
-
-      if (!navigator.onLine) {
-        setCloudStatus('offline');
-        return;
-      }
-
-      const fingerprint = computeDatabaseFingerprint(currentDb);
-      if (!force && lastUploadedFingerprintRef.current === fingerprint) {
-        return;
-      }
-
-      const scope = activeScopeRef.current;
-      isSyncingRef.current = true;
-      setCloudStatus('syncing');
-      setCloudError(null);
-      try {
-        const meta = await uploadBackupToDrive(
-          token,
-          currentDb,
-          cloudFileIdRef.current,
-          scope,
-        );
-        if (cloudTokenRef.current !== token || activeScopeRef.current !== scope) return;
-        cloudFileIdRef.current = meta.id;
-        // Also sync the compressed ZIP archive of per-client PDF statements to Google Drive
-        void import('./lib/clientsZipBackup')
-          .then(({ generateClientsPdfZip }) => generateClientsPdfZip(currentDb, scope))
-          .then(async ({ blob, meta: zipMeta }) => {
-            if (activeScopeRef.current !== scope) return;
-            setClientsZipMeta(zipMeta);
-            if (cloudTokenRef.current === token) {
-              await uploadZipToDriveQuietly(blob, scope);
-            }
-          })
-          .catch(() => {
-            // main backup already succeeded; keep zip sync non-blocking
-          });
-        setCloudRemoteMeta(meta);
-        setCloudLastSyncedAt(meta.modifiedTime);
-        setLastUploadedFingerprint(fingerprint);
-        lastUploadedFingerprintRef.current = fingerprint;
-        setAwaitingInitialChoice(false);
-        setCloudStatus('synced');
-        countdownRef.current = AUTO_SYNC_INTERVAL_SECONDS;
-        nextSyncAtRef.current = Date.now() + AUTO_SYNC_INTERVAL_SECONDS * 1000;
-        setNextSyncSeconds(AUTO_SYNC_INTERVAL_SECONDS);
-        if (force) {
-          pushToast('success', 'تم رفع النسخة الاحتياطية وملف ZIP للعملاء إلى Google Drive بنجاح.');
-        }
-      } catch (err) {
-        if (cloudTokenRef.current !== token) return;
-        if (err instanceof DriveAuthError) {
-          forceConsentOnReconnectRef.current = err.needsConsent;
-          clearDriveAccessToken();
-          setCloudToken(null);
-          cloudTokenRef.current = null;
-          setCloudStatus('needs_reauth');
-          setCloudError(err.message);
-          pushToast(
-            'info',
-            err.needsConsent
-              ? 'يرجى إعادة الربط بحساب Google والموافقة على صلاحية Google Drive.'
-              : 'انتهت جلسة Google Drive. أعد الربط لاستئناف النسخ التلقائي.',
-          );
-        } else {
-          setCloudStatus('error');
-          const msg = err instanceof Error ? err.message : 'تعذرت المزامنة مع Google Drive.';
-          setCloudError(msg);
-          if (force) pushToast('error', msg);
-        }
-      } finally {
-        isSyncingRef.current = false;
-      }
-    },
-    [pushToast, uploadZipToDriveQuietly],
-  );
-
-  const isCheckingCloud = cloudStatus === 'checking';
-
-  // Automatic cloud backup every 40 seconds using real wall-clock + Web Worker heartbeat
-  // so timing stays accurate when minimized/backgrounded, plus immediate flush on leave/return/online.
+  // Hydrate and merge merchant data from scalable Firestore subcollections on login.
   useEffect(() => {
-    if (!cloudToken || !autoSyncEnabled || awaitingInitialChoice || isCheckingCloud) {
+    if (
+      !activeMerchant ||
+      !merchantFirebaseUser ||
+      loadedScopeKey !== activeScopeKey ||
+      !databaseRef.current
+    ) {
       return;
     }
+    const hydrationKey = `${activeMerchant.id}::${merchantFirebaseUser.uid}`;
+    if (hydratedCloudKeyRef.current === hydrationKey) return;
+    hydratedCloudKeyRef.current = hydrationKey;
 
-    const intervalMs = AUTO_SYNC_INTERVAL_SECONDS * 1000;
-    const resetClock = () => {
-      nextSyncAtRef.current = Date.now() + intervalMs;
-      countdownRef.current = AUTO_SYNC_INTERVAL_SECONDS;
-      setNextSyncSeconds(AUTO_SYNC_INTERVAL_SECONDS);
-    };
-    resetClock();
+    const targetScope = activeMerchant.id;
+    setMerchantCloudStatus('syncing');
 
-    const registerBackgroundSync = () => {
-      if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
-      void navigator.serviceWorker.ready
-        .then((registration) => {
-          const syncManager = (
-            registration as ServiceWorkerRegistration & {
-              sync?: { register: (tag: string) => Promise<void> };
-            }
-          ).sync;
-          if (syncManager && typeof syncManager.register === 'function') {
-            return syncManager.register('smart-debt-sync');
-          }
-          return undefined;
-        })
-        .catch(() => {
-          // Background Sync API is optional (supported mainly on Chromium).
-        });
-    };
-
-    const runCheckTick = () => {
-      if (isSyncingRef.current) return;
-      const remainingMs = nextSyncAtRef.current - Date.now();
-      if (remainingMs <= 0) {
-        resetClock();
-        void performCloudUpload(false);
-        registerBackgroundSync();
-      } else {
-        const remainingSec = Math.max(1, Math.ceil(remainingMs / 1000));
-        countdownRef.current = remainingSec;
-        setNextSyncSeconds(remainingSec);
-      }
-    };
-
-    const flushImmediately = (bypassCooldown = false) => {
-      if (isSyncingRef.current) return;
-      const now = Date.now();
-      if (!bypassCooldown && now - lastFlushAtRef.current < 3000) return;
-      lastFlushAtRef.current = now;
-      if (!navigator.onLine) {
-        registerBackgroundSync();
-        return;
-      }
-      resetClock();
-      void performCloudUpload(false);
-    };
-
-    // Inline Web Worker timer resists browser tab-throttling better than window.setInterval
-    let worker: Worker | null = null;
-    let workerUrl: string | null = null;
-    let fallbackTimer: number | null = null;
-
-    if (typeof Worker !== 'undefined' && typeof Blob !== 'undefined') {
-      try {
-        const workerCode = 'setInterval(function(){postMessage(1);}, 1000);';
-        workerUrl = URL.createObjectURL(new Blob([workerCode], { type: 'text/javascript' }));
-        worker = new Worker(workerUrl);
-        worker.onmessage = runCheckTick;
-      } catch {
-        if (workerUrl) {
-          URL.revokeObjectURL(workerUrl);
-          workerUrl = null;
+    void loadMerchantLedgerFromFirestore(targetScope, merchantDb)
+      .then(async (cloud) => {
+        if (activeScopeRef.current !== targetScope) return;
+        if (cloud.merchant && !cloud.merchant.active) {
+          pushToast('error', 'تم إيقاف هذا الحساب مؤقتاً من قبل المطور للبرمجيات.');
+          resetWorkspaceUiState();
+          setAuthState((prev) => logoutApp(prev));
+          void signOutMerchantFirebase().catch(() => {});
+          return;
         }
-        worker = null;
-      }
-    }
-    if (!worker) {
-      fallbackTimer = window.setInterval(runCheckTick, 1000);
-    }
+        const currentLocal = databaseRef.current;
+        if (!currentLocal) return;
 
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') {
-        flushImmediately();
-      } else {
-        const currentDb = databaseRef.current;
-        const hasUnsynced =
-          Boolean(currentDb) &&
-          lastUploadedFingerprintRef.current !== computeDatabaseFingerprint(currentDb!);
-        if (hasUnsynced || Date.now() >= nextSyncAtRef.current) {
-          flushImmediately();
+        const { merged, changed } = mergeCloudLedgerIntoLocal(currentLocal, cloud);
+        if (changed) {
+          const saved = await saveLedgerDatabase(merged, targetScope);
+          if (activeScopeRef.current !== targetScope) return;
+          const updated = { ...merged, lastSavedAt: saved.savedAt };
+          setDatabase(updated);
+          databaseRef.current = updated;
+          lastCloudSnapshotRef.current = updated;
         } else {
-          runCheckTick();
+          lastCloudSnapshotRef.current = currentLocal;
         }
-      }
-    };
-    const handlePageHide = () => flushImmediately();
-    const handleFocus = () => {
-      const currentDb = databaseRef.current;
-      const hasUnsynced =
-        Boolean(currentDb) &&
-        lastUploadedFingerprintRef.current !== computeDatabaseFingerprint(currentDb!);
-      if (hasUnsynced || Date.now() >= nextSyncAtRef.current) {
-        flushImmediately();
-      }
-    };
-    const handleOnline = () => flushImmediately(true);
-    const handleSwMessage = (event: MessageEvent) => {
-      if (event.data?.type === 'BACKGROUND_SYNC_REQUEST') {
-        flushImmediately();
-      }
-    };
 
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('pagehide', handlePageHide);
-    window.addEventListener('beforeunload', handlePageHide);
-    window.addEventListener('focus', handleFocus);
-    window.addEventListener('online', handleOnline);
-    if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.addEventListener('message', handleSwMessage);
-    }
-
-    return () => {
-      if (worker) worker.terminate();
-      if (workerUrl) URL.revokeObjectURL(workerUrl);
-      if (fallbackTimer !== null) window.clearInterval(fallbackTimer);
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('pagehide', handlePageHide);
-      window.removeEventListener('beforeunload', handlePageHide);
-      window.removeEventListener('focus', handleFocus);
-      window.removeEventListener('online', handleOnline);
-      if ('serviceWorker' in navigator) {
-        navigator.serviceWorker.removeEventListener('message', handleSwMessage);
-      }
-    };
-  }, [cloudToken, autoSyncEnabled, awaitingInitialChoice, isCheckingCloud, performCloudUpload]);
-
-  const handleCloudConnect = useCallback(async () => {
-    setIsSigningInCloud(true);
-    setCloudError(null);
-    try {
-      const forceConsent =
-        cloudStatus === 'needs_reauth' ||
-        forceConsentOnReconnectRef.current ||
-        !cloudTokenRef.current;
-      const { user, accessToken } = await signInWithGoogleDrive({ forceConsent });
-      forceConsentOnReconnectRef.current = false;
-      setCloudUser(user);
-      setCloudToken(accessToken);
-      cloudTokenRef.current = accessToken;
-      setCloudStatus('checking');
-
-      const scope = activeScopeRef.current;
-      const [existing, existingZip] = await Promise.all([
-        findLatestDriveBackup(accessToken, scope),
-        findLatestClientsZipOnDrive(accessToken, scope).catch(() => null),
-      ]);
-      if (cloudTokenRef.current !== accessToken || activeScopeRef.current !== scope) return;
-      setCloudRemoteMeta(existing);
-      cloudFileIdRef.current = existing?.id ?? null;
-      cloudZipFileIdRef.current = existingZip?.id ?? null;
-      setAwaitingInitialChoice(true);
-      setCloudStatus('ready');
-      if (existing) {
-        pushToast('info', 'تم العثور على نسخة احتياطية سابقة في Google Drive.');
-      } else {
-        // Upload the fresh clients ZIP archive quietly upon signing in
-        const currentDb = databaseRef.current;
-        let zipSaved = false;
-        if (currentDb) {
-          try {
-            const { generateClientsPdfZip } = await import('./lib/clientsZipBackup');
-            const { blob, meta: zipMeta } = await generateClientsPdfZip(currentDb, scope);
-            if (activeScopeRef.current !== scope) return;
-            setClientsZipMeta(zipMeta);
-            if (cloudTokenRef.current === accessToken) {
-              zipSaved = await uploadZipToDriveQuietly(blob, scope);
-            }
-          } catch {
-            zipSaved = false;
-          }
+        // Push any local-only records that are not yet in Firestore
+        const cloudHasFewer =
+          merged.contacts.length > cloud.contacts.length ||
+          merged.transactions.length > cloud.transactions.length ||
+          (!cloud.settings && (merged.contacts.length > 0 || merged.transactions.length > 0));
+        if (cloudHasFewer) {
+          await syncMerchantLedgerDiffToFirestore(targetScope, null, merged, merchantDb);
         }
-        if (cloudTokenRef.current !== accessToken || activeScopeRef.current !== scope) return;
-        pushToast(
-          'success',
-          zipSaved
-            ? 'تم ربط Google Drive وحفظ أرشيف العملاء المضغوط بنجاح.'
-            : 'تم ربط Google Drive بنجاح. اضغط "رفع أول نسخة" لبدء النسخ التلقائي.',
+
+        if (activeScopeRef.current !== targetScope) return;
+        setMerchantCloudStatus('synced');
+        setAuthState((prev) =>
+          updateMerchantCloudMeta(prev, targetScope, {
+            cloudSynced: true,
+            authUid: merchantFirebaseUser.uid,
+            contactsCount: merged.contacts.length,
+            transactionsCount: merged.transactions.length,
+            lastSyncedAt: new Date().toISOString(),
+          }),
         );
-      }
-    } catch (err) {
-      if (err instanceof DriveAuthError) {
-        forceConsentOnReconnectRef.current = err.needsConsent;
-        clearDriveAccessToken();
-        setCloudToken(null);
-        cloudTokenRef.current = null;
-        setCloudStatus('needs_reauth');
-        setCloudError(err.message);
-        pushToast('error', err.message);
-      } else {
-        const message =
-          err instanceof Error && err.message
-            ? err.message
-            : 'تعذر تسجيل الدخول بحساب Google. تأكد من السماح بالنوافذ المنبثقة.';
-        setCloudError(message);
-        setCloudStatus(cloudTokenRef.current ? 'error' : 'disconnected');
-        pushToast('error', message);
-      }
-    } finally {
-      setIsSigningInCloud(false);
-    }
-  }, [cloudStatus, pushToast, uploadZipToDriveQuietly]);
-
-  const handleCloudDisconnect = useCallback(() => {
-    void (async () => {
-      try {
-        await signOutGoogleDrive();
-      } catch {
-        // ignore sign out errors
-      }
-      forceConsentOnReconnectRef.current = false;
-      setCloudUser(null);
-      setCloudToken(null);
-      cloudTokenRef.current = null;
-      setCloudRemoteMeta(null);
-      cloudFileIdRef.current = null;
-      cloudZipFileIdRef.current = null;
-      setAwaitingInitialChoice(false);
-      setCloudLastSyncedAt(null);
-      setLastUploadedFingerprint(null);
-      lastUploadedFingerprintRef.current = null;
-      setCloudError(null);
-      setCloudStatus('disconnected');
-      pushToast('info', 'تم فصل حساب Google Drive. بياناتك المحلية ما زالت محفوظة.');
-    })();
-  }, [pushToast]);
-
-  const handleCloudToggleAutoSync = useCallback(
-    (enabled: boolean) => {
-      const scope = activeScopeRef.current;
-      setAutoSyncEnabled(enabled);
-      try {
-        window.localStorage.setItem(getScopedAutoSyncPrefKey(scope), enabled ? '1' : '0');
-      } catch {
-        // ignore storage error
-      }
-      countdownRef.current = AUTO_SYNC_INTERVAL_SECONDS;
-      setNextSyncSeconds(AUTO_SYNC_INTERVAL_SECONDS);
-      pushToast(
-        'info',
-        enabled
-          ? `تم تفعيل النسخ الاحتياطي التلقائي كل ${AUTO_SYNC_INTERVAL_SECONDS} ثانية.`
-          : 'تم إيقاف النسخ الاحتياطي التلقائي مؤقتاً.',
-      );
-    },
-    [pushToast],
-  );
-
-  const handleCloudConfirmInitialUpload = useCallback(() => {
-    const scope = activeScopeRef.current;
-    if (cloudRemoteMeta) {
-      setConfirmState({
-        open: true,
-        title: 'تأكيد استبدال النسخة السحابية',
-        description:
-          `توجد نسخة احتياطية سابقة في Google Drive. هل تريد تحديثها واستبدال محتواها ببيانات هذا الجهاز وتفعيل النسخ التلقائي كل ${AUTO_SYNC_INTERVAL_SECONDS} ثانية؟`,
-        confirmLabel: 'تحديث وتفعيل المزامنة',
-        variant: 'primary',
-        onConfirm: () => {
-          setConfirmState(null);
-          setAutoSyncEnabled(true);
-          try {
-            window.localStorage.setItem(getScopedAutoSyncPrefKey(scope), '1');
-          } catch {
-            // ignore
-          }
-          void performCloudUpload(true);
-        },
+      })
+      .catch((error) => {
+        if (activeScopeRef.current !== targetScope) return;
+        if (isPermissionDeniedError(error)) {
+          setMerchantCloudStatus('error');
+        } else {
+          setMerchantCloudStatus('offline');
+        }
       });
-      return;
-    }
-    setAutoSyncEnabled(true);
-    try {
-      window.localStorage.setItem(getScopedAutoSyncPrefKey(scope), '1');
-    } catch {
-      // ignore
-    }
-    void performCloudUpload(true);
-  }, [cloudRemoteMeta, performCloudUpload]);
-
-  const handleCloudRequestRestore = useCallback(async () => {
-    const token = cloudTokenRef.current;
-    const remote = cloudRemoteMeta;
-    const currentDb = databaseRef.current;
-    const scope = activeScopeRef.current;
-    if (!token || !remote || !currentDb) return;
-
-    setIsRestoringCloud(true);
-    setCloudError(null);
-    try {
-      const downloaded = await downloadBackupFromDrive(token, remote.id);
-      if (activeScopeRef.current !== scope) return;
-      setConfirmState({
-        open: true,
-        title: 'تأكيد الاستعادة من Google Drive',
-        description: `تحتوي النسخة السحابية على ${downloaded.contacts.length} حساب و${downloaded.transactions.length} عملية مالية. سيتم حفظ نقطة استعادة محلية أولاً ثم استبدال بيانات هذا الجهاز بالنسخة السحابية.`,
-        confirmLabel: 'استعادة البيانات الآن',
-        variant: 'primary',
-        onConfirm: () => {
-          setConfirmState(null);
-          void (async () => {
-            try {
-              const snaps = await createSnapshot(
-                currentDb,
-                'قبل الاستعادة من Google Drive',
-                scope,
-              );
-              if (activeScopeRef.current !== scope) return;
-              setSnapshots(snaps);
-              const restored: LedgerDatabase = {
-                ...downloaded,
-                lastSavedAt: new Date().toISOString(),
-              };
-              await persistDatabase(restored, scope);
-              const fp = computeDatabaseFingerprint(restored);
-              setLastUploadedFingerprint(fp);
-              lastUploadedFingerprintRef.current = fp;
-              setAwaitingInitialChoice(false);
-              setCloudLastSyncedAt(remote.modifiedTime);
-              setCloudStatus('synced');
-              setSelectedContactId(null);
-              countdownRef.current = AUTO_SYNC_INTERVAL_SECONDS;
-              nextSyncAtRef.current = Date.now() + AUTO_SYNC_INTERVAL_SECONDS * 1000;
-              setNextSyncSeconds(AUTO_SYNC_INTERVAL_SECONDS);
-              pushToast('success', 'تمت استعادة الدفتر من Google Drive بنجاح.');
-            } catch (restoreErr) {
-              recordHandledError('storage', restoreErr);
-              setHandledErrors(loadHandledErrors());
-              pushToast('error', 'تعذر حفظ النسخة المستعادة محلياً. يرجى المحاولة مرة أخرى.');
-            }
-          })();
-        },
-      });
-    } catch (err) {
-      if (cloudTokenRef.current !== token) return;
-      if (err instanceof DriveAuthError) {
-        forceConsentOnReconnectRef.current = err.needsConsent;
-        clearDriveAccessToken();
-        setCloudToken(null);
-        cloudTokenRef.current = null;
-        setCloudStatus('needs_reauth');
-        setCloudError(err.message);
-      } else {
-        const msg =
-          err instanceof Error ? err.message : 'تعذر تنزيل النسخة الاحتياطية من Google Drive.';
-        setCloudError(msg);
-        pushToast('error', msg);
-      }
-    } finally {
-      setIsRestoringCloud(false);
-    }
-  }, [cloudRemoteMeta, persistDatabase, pushToast]);
-
-  const hasUnsyncedChanges = useMemo(() => {
-    if (!database || !lastUploadedFingerprint) return false;
-    return computeDatabaseFingerprint(database) !== lastUploadedFingerprint;
-  }, [database, lastUploadedFingerprint]);
-
-  const cloudUIState: CloudSyncUIState = useMemo(
-    () => ({
-      user: cloudUser,
-      status: cloudStatus,
-      remoteMeta: cloudRemoteMeta,
-      backupFileName: getDriveBackupFileName(activeScopeKey),
-      awaitingInitialChoice,
-      lastSyncedAt: cloudLastSyncedAt,
-      autoSyncEnabled,
-      nextSyncSeconds,
-      hasUnsyncedChanges,
-      errorMessage: cloudError,
-      isSigningIn: isSigningInCloud,
-      isRestoring: isRestoringCloud,
-    }),
-    [
-      activeScopeKey,
-      cloudUser,
-      cloudStatus,
-      cloudRemoteMeta,
-      awaitingInitialChoice,
-      cloudLastSyncedAt,
-      autoSyncEnabled,
-      nextSyncSeconds,
-      hasUnsyncedChanges,
-      cloudError,
-      isSigningInCloud,
-      isRestoringCloud,
-    ],
-  );
+  }, [activeMerchant, activeScopeKey, loadedScopeKey, merchantFirebaseUser, pushToast, resetWorkspaceUiState]);
 
   const summaries = useMemo(() => {
     if (!database) return [];
@@ -2142,8 +1633,14 @@ export default function App() {
 
   const handleLogout = useCallback(
     (toastMessage = 'تم قفل التطبيق وتسجيل الخروج. بياناتك محفوظة بأمان.') => {
+      if (cloudSyncTimerRef.current !== null) {
+        window.clearTimeout(cloudSyncTimerRef.current);
+        cloudSyncTimerRef.current = null;
+      }
+      hydratedCloudKeyRef.current = null;
+      lastCloudSnapshotRef.current = null;
+      setMerchantCloudStatus('idle');
       resetWorkspaceUiState();
-      resetCloudSessionInMemory(true);
       clearContactPickerDraft();
       setDatabase(null);
       databaseRef.current = null;
@@ -2152,11 +1649,13 @@ export default function App() {
       setAuthState((prev) => logoutApp(prev));
       if (firebaseUser) {
         void signOutDeveloperFirebase().catch(() => {});
-        void signOutFirebase().catch(() => {});
+      }
+      if (merchantFirebaseUser) {
+        void signOutMerchantFirebase().catch(() => {});
       }
       pushToast('info', toastMessage);
     },
-    [firebaseUser, pushToast, resetCloudSessionInMemory, resetWorkspaceUiState],
+    [firebaseUser, merchantFirebaseUser, pushToast, resetWorkspaceUiState],
   );
 
   useEffect(() => {
@@ -2164,17 +1663,6 @@ export default function App() {
       setActivePage('dashboard');
     }
   }, [isDeveloperSession, activePage]);
-
-  const openCloudSync = () => {
-    if (isDeveloperSession) {
-      navigate('settings');
-      return;
-    }
-    navigate('security');
-    window.setTimeout(() => {
-      document.getElementById('cloud-sync-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }, 180);
-  };
 
   const navItems: { id: ActivePage; label: string; icon: typeof LayoutDashboard; count?: number }[] = [
     { id: 'dashboard', label: 'لوحة التحكم', icon: LayoutDashboard },
@@ -2221,7 +1709,6 @@ export default function App() {
           onAuthChange={setAuthState}
           onLoginSuccess={(isFirstSetup, role, merchantName, nextDevSession) => {
             resetWorkspaceUiState();
-            resetCloudSessionInMemory(true);
             setDevSession(nextDevSession ?? null);
             const cleanName = merchantName?.trim();
             pushToast(
@@ -2324,49 +1811,6 @@ export default function App() {
             تسجيل عملية سريعة
           </button>
 
-          <button
-            type="button"
-            onClick={openCloudSync}
-            className={`w-full flex items-center justify-between px-3.5 py-2 rounded-lg text-xs font-medium transition-colors ${
-              cloudStatus === 'synced'
-                ? 'bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 border border-emerald-200/70 dark:border-emerald-800/60'
-                : cloudStatus === 'syncing' || cloudStatus === 'checking'
-                  ? 'bg-gold-500/15 text-gold-700 dark:text-gold-300 border border-gold-500/30'
-                  : cloudStatus === 'error' || cloudStatus === 'needs_reauth' || cloudStatus === 'offline'
-                    ? 'bg-amber-50/70 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300 border border-amber-200/70 dark:border-amber-800/60'
-                    : 'text-slate-600 dark:text-[#96a7b9] hover:bg-slate-100 dark:hover:bg-navy-800'
-            }`}
-          >
-            <span className="inline-flex items-center gap-2 truncate">
-              {cloudStatus === 'syncing' || cloudStatus === 'checking' ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-              ) : cloudStatus === 'disconnected' || cloudStatus === 'offline' ? (
-                <CloudOff className="w-3.5 h-3.5 shrink-0" />
-              ) : (
-                <Cloud className="w-3.5 h-3.5 shrink-0" />
-              )}
-              <span className="truncate">
-                {cloudStatus === 'synced'
-                  ? autoSyncEnabled && !awaitingInitialChoice
-                    ? `Drive · ${nextSyncSeconds}ث`
-                    : 'Drive متصل'
-                  : cloudStatus === 'syncing'
-                    ? 'جارٍ النسخ...'
-                    : cloudStatus === 'checking'
-                      ? 'فحص Drive...'
-                      : cloudStatus === 'ready'
-                        ? 'تأكيد Drive'
-                        : cloudStatus === 'needs_reauth'
-                          ? 'أعد ربط Drive'
-                          : cloudStatus === 'offline'
-                            ? 'دون إنترنت'
-                            : cloudStatus === 'error'
-                              ? 'خطأ في Drive'
-                              : 'المزامنة السحابية (Drive)'}
-              </span>
-            </span>
-          </button>
-
           <PWAInstallButton
             variant="sidebar"
             apkDownloadUrl={authState.apkDownloadUrl}
@@ -2429,29 +1873,37 @@ export default function App() {
                 <p className="text-[10px] font-mono text-slate-500 dark:text-[#8ea0b3] truncate" dir="ltr">
                   {activeMerchant.phone}
                 </p>
+                {merchantCloudStatus === 'synced' && (
+                  <p className="text-[10px] font-medium text-emerald-700 dark:text-emerald-400 truncate">
+                    قاعدة سحابية متصلة
+                  </p>
+                )}
+                {merchantCloudStatus === 'syncing' && (
+                  <p className="text-[10px] font-medium text-sky-700 dark:text-sky-400 truncate">
+                    جاري حفظ السجلات سحابياً...
+                  </p>
+                )}
+                {merchantCloudStatus === 'offline' && (
+                  <p className="text-[10px] font-medium text-amber-700 dark:text-amber-400 truncate">
+                    حفظ محلي مؤقت (بدون إنترنت)
+                  </p>
+                )}
               </div>
             </div>
           )}
 
-          {firebaseUser && (
+          {isDeveloperSession && (
             <div className="px-3 py-2 rounded-lg bg-[#f7f5ef] dark:bg-navy-850 border border-[#e4decf] dark:border-navy-800 flex items-center gap-2 min-w-0">
-              {firebaseUser.photoURL && (
-                <img
-                  src={firebaseUser.photoURL}
-                  alt=""
-                  className="w-6 h-6 rounded-full shrink-0 object-cover"
-                  referrerPolicy="no-referrer"
-                />
-              )}
+              <div className="w-6 h-6 rounded-md bg-gold-500/15 text-gold-700 dark:text-gold-300 flex items-center justify-center shrink-0">
+                <ShieldCheck className="w-3.5 h-3.5" />
+              </div>
               <div className="min-w-0">
                 <p className="text-[11px] font-semibold text-navy-900 dark:text-[#f4f1e8] truncate">
-                  {firebaseUser.displayName || 'حساب Google'}
+                  حساب المطور
                 </p>
-                {firebaseUser.email && (
-                  <p className="text-[10px] text-slate-500 dark:text-[#8ea0b3] truncate" dir="ltr">
-                    {firebaseUser.email}
-                  </p>
-                )}
+                <p className="text-[10px] text-slate-500 dark:text-[#8ea0b3] truncate">
+                  المطور للبرمجيات
+                </p>
               </div>
             </div>
           )}
@@ -2526,36 +1978,6 @@ export default function App() {
               })}
             </nav>
             <div className="p-4 border-t border-[#e4decf] dark:border-navy-800 space-y-2">
-              <button
-                type="button"
-                onClick={openCloudSync}
-                className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-lg text-xs font-semibold border transition-colors ${
-                  cloudStatus === 'synced'
-                    ? 'bg-emerald-50/70 dark:bg-emerald-950/35 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
-                    : cloudStatus === 'syncing' || cloudStatus === 'checking'
-                      ? 'bg-gold-500/15 text-gold-700 dark:text-gold-300 border-gold-500/35'
-                      : cloudStatus === 'error' || cloudStatus === 'needs_reauth' || cloudStatus === 'offline'
-                        ? 'bg-amber-50/70 dark:bg-amber-950/35 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800'
-                        : 'bg-[#f7f5ef] dark:bg-navy-850 border-[#e4decf] dark:border-navy-700 text-navy-800 dark:text-[#dfd9c8]'
-                }`}
-              >
-                <span className="inline-flex items-center gap-2 truncate">
-                  {cloudStatus === 'syncing' || cloudStatus === 'checking' ? (
-                    <Loader2 className="w-4 h-4 animate-spin shrink-0" />
-                  ) : cloudStatus === 'disconnected' || cloudStatus === 'offline' ? (
-                    <CloudOff className="w-4 h-4 shrink-0" />
-                  ) : (
-                    <Cloud className="w-4 h-4 shrink-0" />
-                  )}
-                  <span>
-                    {cloudStatus === 'synced'
-                      ? 'Google Drive متصل'
-                      : cloudStatus === 'needs_reauth'
-                        ? 'إعادة ربط Google Drive'
-                        : 'المزامنة السحابية (Drive)'}
-                  </span>
-                </span>
-              </button>
               <PWAInstallButton
                 variant="drawer"
                 apkDownloadUrl={authState.apkDownloadUrl}
@@ -2649,29 +2071,6 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={openCloudSync}
-              aria-label="حالة المزامنة السحابية (Google Drive)"
-              title="المزامنة السحابية (Google Drive)"
-              className={`p-2 rounded-lg border transition-colors ${
-                cloudStatus === 'synced'
-                  ? 'bg-emerald-50 dark:bg-emerald-950/35 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
-                  : cloudStatus === 'syncing' || cloudStatus === 'checking'
-                    ? 'bg-gold-500/15 border-gold-500/35 text-gold-700 dark:text-gold-300'
-                    : cloudStatus === 'error' || cloudStatus === 'needs_reauth' || cloudStatus === 'offline'
-                      ? 'bg-amber-50 dark:bg-amber-950/35 border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-300'
-                      : 'border-[#e4decf] dark:border-navy-700 text-slate-500 dark:text-[#96a7b9]'
-              }`}
-            >
-              {cloudStatus === 'syncing' || cloudStatus === 'checking' ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : cloudStatus === 'disconnected' || cloudStatus === 'offline' ? (
-                <CloudOff className="w-4 h-4" />
-              ) : (
-                <Cloud className="w-4 h-4" />
-              )}
-            </button>
             <PWAInstallButton
               variant="compact"
               apkDownloadUrl={authState.apkDownloadUrl}
@@ -2794,13 +2193,6 @@ export default function App() {
             <SecurityView
               config={securityConfig}
               merchantName={activeMerchant?.name}
-              cloud={cloudUIState}
-              onCloudConnect={handleCloudConnect}
-              onCloudDisconnect={handleCloudDisconnect}
-              onCloudToggleAutoSync={handleCloudToggleAutoSync}
-              onCloudSyncNow={() => void performCloudUpload(true)}
-              onCloudRequestRestore={() => void handleCloudRequestRestore()}
-              onCloudConfirmInitialUpload={handleCloudConfirmInitialUpload}
               onUpdateConfig={handleUpdateSecurityConfig}
               onRequireVerification={(desc, onVerified) => {
                 setPendingVerification({
@@ -2822,13 +2214,6 @@ export default function App() {
               healthReport={healthReport}
               handledErrors={handledErrors}
               snapshots={snapshots}
-              cloud={cloudUIState}
-              onCloudConnect={handleCloudConnect}
-              onCloudDisconnect={handleCloudDisconnect}
-              onCloudToggleAutoSync={handleCloudToggleAutoSync}
-              onCloudSyncNow={() => void performCloudUpload(true)}
-              onCloudRequestRestore={() => void handleCloudRequestRestore()}
-              onCloudConfirmInitialUpload={handleCloudConfirmInitialUpload}
               onSaveSettings={handleSaveSettings}
               onCreateSnapshot={handleCreateSnapshot}
               onRestoreSnapshot={handleRestoreSnapshot}

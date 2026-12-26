@@ -21,14 +21,13 @@ export default defineConfig(() => {
           'pwa-192x192.png',
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
-          'sw-sync.js',
         ],
         manifest: {
           id: base,
           name: 'دفتر الديون الذكي',
           short_name: 'دفتر الديون',
           description:
-            'تطبيق متكامل لإدارة الديون والحسابات والعملاء والموردين مع كشوفات حساب وتذكيرات واتساب وحماية بالبصمة ومزامنة سحابية.',
+            'تطبيق متكامل لإدارة الديون والحسابات والعملاء والموردين مع كشوفات حساب وتذكيرات واتساب وحماية بالبصمة.',
           lang: 'ar',
           dir: 'rtl',
           start_url: base,
@@ -85,7 +84,6 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
-          importScripts: [`${base}sw-sync.js`],
           cleanupOutdatedCaches: true,
           clientsClaim: true,
           skipWaiting: true,
@@ -96,7 +94,6 @@ export default defineConfig(() => {
           navigateFallbackDenylist: [
             /^\/api\//,
             /^\/sw\.js$/,
-            /^\/sw-sync\.js$/,
             /^\/install\.html$/,
             /^\/privacy\.html$/,
           ],
@@ -182,6 +179,7 @@ export default defineConfig(() => {
         'lucide-react',
         'firebase/app',
         'firebase/auth',
+        'firebase/firestore',
       ],
     },
     resolve: {
