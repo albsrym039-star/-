@@ -32,6 +32,7 @@ import {
 } from '../lib/securityLock';
 
 import { toAsciiDigits } from '../lib/firebase';
+import { buildDraftKey, clearDraft, loadDraft, saveDraft } from '../lib/autoSaveDraft';
 
 export interface MerchantProfileFields {
   businessName: string;
@@ -41,9 +42,13 @@ export interface MerchantProfileFields {
 
 interface SecurityViewProps {
   config: SecurityConfig;
+  scopeKey?: string;
   merchantName?: string;
   merchantProfile?: MerchantProfileFields;
-  onSaveMerchantProfile?: (profile: MerchantProfileFields) => void;
+  onSaveMerchantProfile?: (
+    profile: MerchantProfileFields,
+    options?: { silent?: boolean },
+  ) => void;
   onUpdateConfig: (next: SecurityConfig) => void;
   onRequireVerification: (description: string, onVerified: () => void) => void;
   onLockNow: () => void;
@@ -52,6 +57,7 @@ interface SecurityViewProps {
 
 export function SecurityView({
   config,
+  scopeKey,
   merchantName,
   merchantProfile,
   onSaveMerchantProfile,
@@ -69,23 +75,29 @@ export function SecurityView({
   const [pwdError, setPwdError] = useState<string | null>(null);
   const [savingPwd, setSavingPwd] = useState(false);
 
+  const profileDraftKey = buildDraftKey('merchant_profile', scopeKey);
+  const initialDraft = loadDraft<MerchantProfileFields>(profileDraftKey);
+
   const [businessNameInput, setBusinessNameInput] = useState(
-    merchantProfile?.businessName ?? '',
+    initialDraft?.businessName ?? merchantProfile?.businessName ?? '',
   );
   const [businessPhoneInput, setBusinessPhoneInput] = useState(
-    merchantProfile?.businessPhone ?? '',
+    initialDraft?.businessPhone ?? merchantProfile?.businessPhone ?? '',
   );
   const [mastercardInput, setMastercardInput] = useState(
-    merchantProfile?.mastercardNumber ?? '',
+    initialDraft?.mastercardNumber ?? merchantProfile?.mastercardNumber ?? '',
   );
   const [profileError, setProfileError] = useState<string | null>(null);
+  const [profileAutoSaved, setProfileAutoSaved] = useState(false);
 
   useEffect(() => {
     if (!merchantProfile) return;
+    if (loadDraft<MerchantProfileFields>(profileDraftKey)) return;
     setBusinessNameInput(merchantProfile.businessName);
     setBusinessPhoneInput(merchantProfile.businessPhone);
     setMastercardInput(merchantProfile.mastercardNumber);
   }, [
+    profileDraftKey,
     merchantProfile?.businessName,
     merchantProfile?.businessPhone,
     merchantProfile?.mastercardNumber,
@@ -263,6 +275,57 @@ export function SecurityView({
     });
   };
 
+  useEffect(() => {
+    if (!merchantProfile || !onSaveMerchantProfile) return;
+    const cleanName = businessNameInput.trim().slice(0, 100);
+    const cleanPhone = toAsciiDigits(businessPhoneInput).trim().slice(0, 30);
+    const cleanCard = toAsciiDigits(mastercardInput).replace(/[^\d]/g, '').slice(0, 10);
+    const unchanged =
+      cleanName === (merchantProfile.businessName ?? '').trim() &&
+      cleanPhone === (merchantProfile.businessPhone ?? '').trim() &&
+      cleanCard === (merchantProfile.mastercardNumber ?? '').trim();
+
+    if (unchanged) {
+      clearDraft(profileDraftKey);
+      return;
+    }
+
+    saveDraft<MerchantProfileFields>(profileDraftKey, {
+      businessName: businessNameInput,
+      businessPhone: businessPhoneInput,
+      mastercardNumber: mastercardInput,
+    });
+    setProfileAutoSaved(false);
+
+    // If security lock is enabled, keep draft saved locally until verified via submit button.
+    if (config.enabled && ready) return;
+    if (cleanPhone && cleanPhone.replace(/[^\d]/g, '').length < 6) return;
+    if (cleanCard && cleanCard.length !== 10) return;
+
+    const timer = window.setTimeout(() => {
+      onSaveMerchantProfile(
+        {
+          businessName: cleanName,
+          businessPhone: cleanPhone,
+          mastercardNumber: cleanCard,
+        },
+        { silent: true },
+      );
+      clearDraft(profileDraftKey);
+      setProfileAutoSaved(true);
+    }, 1100);
+    return () => window.clearTimeout(timer);
+  }, [
+    businessNameInput,
+    businessPhoneInput,
+    mastercardInput,
+    merchantProfile,
+    onSaveMerchantProfile,
+    profileDraftKey,
+    config.enabled,
+    ready,
+  ]);
+
   const handleSaveMerchantProfile = (e: FormEvent) => {
     e.preventDefault();
     if (!onSaveMerchantProfile) return;
@@ -281,10 +344,14 @@ export function SecurityView({
       return;
     }
 
-    onSaveMerchantProfile({
-      businessName: cleanName,
-      businessPhone: cleanPhone,
-      mastercardNumber: cleanCard,
+    withGuardIfProtected('تعديل معلومات حساب التاجر', () => {
+      onSaveMerchantProfile({
+        businessName: cleanName,
+        businessPhone: cleanPhone,
+        mastercardNumber: cleanCard,
+      });
+      clearDraft(profileDraftKey);
+      setProfileAutoSaved(true);
     });
   };
 
@@ -332,14 +399,14 @@ export function SecurityView({
     },
     {
       key: 'protectEditContact',
-      title: 'حماية تعديل بيانات العميل',
-      desc: 'التحقق من هويتك قبل السماح بتعديل اسم العميل أو رقم هاتفه أو ملاحظاته.',
+      title: 'حماية تعديل الحساب والعمليات',
+      desc: 'التحقق من هويتك بالبصمة أو كلمة المرور قبل تعديل بيانات العميل أو عملياته المالية أو معلومات حساب التاجر.',
       icon: PencilLine,
     },
     {
       key: 'protectDeleteContact',
-      title: 'حماية حذف بيانات العميل',
-      desc: 'طبقة أمان إضافية تمنع حذف أي عميل أو عملياته عن طريق الخطأ أو من غير إذن.',
+      title: 'حماية حذف الحساب والعمليات',
+      desc: 'طبقة أمان تمنع حذف أي حساب عميل أو عملية مالية بدون تحقق أمني، مع تأكيد إضافي بكتابة «حذف».',
       icon: UserX,
     },
   ];
@@ -481,8 +548,15 @@ export function SecurityView({
             )}
 
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <p className="text-[11px] text-slate-500 dark:text-[#8ea0b3]">
-                تُحفظ البيانات على جهازك وتتزامن تلقائياً مع حسابك السحابي عند الاتصال بالإنترنت.
+              <p className="text-[11px] text-slate-500 dark:text-[#8ea0b3] inline-flex items-center gap-1.5">
+                {profileAutoSaved ? (
+                  <>
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    تم الحفظ تلقائياً على جهازك ومزامنته سحابياً.
+                  </>
+                ) : (
+                  'تُحفظ البيانات تلقائياً على جهازك وتتزامن مع حسابك السحابي عند الاتصال بالإنترنت.'
+                )}
               </p>
               <button
                 type="submit"

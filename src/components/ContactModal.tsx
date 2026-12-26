@@ -8,6 +8,7 @@ import {
   pickDeviceContact,
 } from '../lib/deviceContactPicker';
 import { formatAmountInput, parseAmountInput } from '../lib/amountText';
+import { buildDraftKey, clearDraft, loadDraft, saveDraft } from '../lib/autoSaveDraft';
 import { AmountInput } from './AmountInput';
 
 export type InitialAccountDirection = 'for_you' | 'on_you';
@@ -24,6 +25,7 @@ export interface ContactModalSubmitData {
 
 interface ContactModalProps {
   open: boolean;
+  scopeKey?: string;
   editingContact?: Contact | null;
   initialDraft?: ContactFormDraftFields | null;
   currencyCode?: string;
@@ -36,6 +38,7 @@ interface ContactModalProps {
 
 export function ContactModal({
   open,
+  scopeKey,
   editingContact,
   initialDraft,
   currencyCode,
@@ -50,33 +53,76 @@ export function ContactModal({
   const [amount, setAmount] = useState('');
   const [direction, setDirection] = useState<InitialAccountDirection>('for_you');
   const [details, setDetails] = useState('');
+  const [draftRestored, setDraftRestored] = useState(false);
   const [error, setError] = useState('');
   const [pickerHint, setPickerHint] = useState('');
   const [showVCardFallback, setShowVCardFallback] = useState(false);
   const [isPicking, setIsPicking] = useState(false);
   const isPickingRef = useRef(false);
+  const draftHydratedRef = useRef(false);
   const vcardInputRef = useRef<HTMLInputElement | null>(null);
 
+  const draftKey = buildDraftKey(`contact_modal_${editingContact?.id ?? 'new'}`, scopeKey);
+
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      draftHydratedRef.current = false;
+      setDraftRestored(false);
+      return;
+    }
     if (initialDraft) {
       setName(initialDraft.name);
       setPhone(initialDraft.phone);
       setAmount(formatAmountInput(initialDraft.amount));
       setDirection(initialDraft.direction);
       setDetails(initialDraft.details);
+      setDraftRestored(false);
     } else {
-      setName(editingContact?.name ?? '');
-      setPhone(editingContact?.phone ?? '');
-      setAmount('');
-      setDirection('for_you');
-      setDetails(editingContact?.notes ?? '');
+      const saved = loadDraft<ContactFormDraftFields>(draftKey);
+      const hasSaved = Boolean(
+        saved && (saved.name.trim() || saved.phone.trim() || saved.amount.trim() || saved.details.trim()),
+      );
+      if (saved && hasSaved) {
+        setName(saved.name);
+        setPhone(saved.phone);
+        setAmount(formatAmountInput(saved.amount));
+        setDirection(saved.direction || 'for_you');
+        setDetails(saved.details);
+        setDraftRestored(true);
+      } else {
+        setName(editingContact?.name ?? '');
+        setPhone(editingContact?.phone ?? '');
+        setAmount('');
+        setDirection('for_you');
+        setDetails(editingContact?.notes ?? '');
+        setDraftRestored(false);
+      }
     }
+    draftHydratedRef.current = true;
     setError('');
     setPickerHint('');
     setShowVCardFallback(false);
     setIsPicking(false);
-  }, [open, editingContact, initialDraft]);
+  }, [open, editingContact, initialDraft, draftKey]);
+
+  useEffect(() => {
+    if (!open || !draftHydratedRef.current) return;
+    const hasContent = Boolean(name.trim() || phone.trim() || amount.trim() || details.trim());
+    const matchesOriginal = editingContact
+      ? name === editingContact.name &&
+        phone === editingContact.phone &&
+        details === editingContact.notes
+      : !hasContent;
+
+    const timer = window.setTimeout(() => {
+      if (matchesOriginal) {
+        clearDraft(draftKey);
+      } else {
+        saveDraft<ContactFormDraftFields>(draftKey, { name, phone, amount, direction, details });
+      }
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [open, name, phone, amount, direction, details, draftKey, editingContact]);
 
   useEffect(() => {
     if (!open) return;
@@ -201,6 +247,8 @@ export function ContactModal({
       initialAmount: parsedAmount,
       initialDirection: parsedAmount ? direction : undefined,
     });
+    clearDraft(draftKey);
+    setDraftRestored(false);
     onClose();
   };
 
@@ -232,6 +280,27 @@ export function ContactModal({
             <X className="w-4 h-4" />
           </button>
         </div>
+
+        {draftRestored && (
+          <div className="px-6 py-2 bg-emerald-50/80 dark:bg-emerald-950/30 border-b border-emerald-200/70 dark:border-emerald-800/50 flex items-center justify-between gap-2 text-[11px] text-emerald-800 dark:text-emerald-300 shrink-0">
+            <span>تم استرجاع المسودة المحفوظة تلقائياً.</span>
+            <button
+              type="button"
+              onClick={() => {
+                clearDraft(draftKey);
+                setName(editingContact?.name ?? '');
+                setPhone(editingContact?.phone ?? '');
+                setAmount('');
+                setDirection('for_you');
+                setDetails(editingContact?.notes ?? '');
+                setDraftRestored(false);
+              }}
+              className="font-bold underline hover:opacity-80"
+            >
+              مسح المسودة
+            </button>
+          </div>
+        )}
 
         <form onSubmit={handleSubmit} className="modal-scroll p-6 space-y-4 overflow-y-auto">
           {error && (

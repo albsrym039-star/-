@@ -54,7 +54,9 @@ import {
 import {
   getCurrentDeveloperUser,
   provisionMerchantAuthAccount,
+  refreshDeveloperEmailVerification,
   sendDeveloperEmailVerification,
+  subscribeToFirebaseAuth,
 } from '../lib/firebase';
 import {
   deleteMerchantFromFirestore,
@@ -70,6 +72,8 @@ import {
   type AnnouncementLevel,
   type MerchantCommandType,
 } from '../lib/merchantCloudDb';
+import { buildDraftKey, clearDraft, loadDraft, saveDraft } from '../lib/autoSaveDraft';
+import { ConfirmModal } from './ConfirmModal';
 import { WhatsAppChannelButtons } from './WhatsAppChannelButtons';
 import { QrCodeModal } from './QrCodeModal';
 
@@ -121,9 +125,52 @@ export function LifetimeActivationCard({
   onAuthChange,
   onNotify,
 }: LifetimeActivationCardProps) {
+  // Draft keys for developer inputs (NEVER persist plaintext passwords!)
+  const merchantDraftKey = buildDraftKey('dev_merchant_form', 'developer');
+  const channelDraftKey = buildDraftKey('dev_channel_form', 'developer');
+  const globalDraftKey = buildDraftKey('dev_global_broadcast', 'developer');
+  const notifyDraftKey = buildDraftKey('dev_notify_drafts', 'developer');
+  const apkDraftKey = buildDraftKey('dev_apk_url', 'developer');
+
+  const initialMerchantDraft = useMemo(
+    () => loadDraft<{ name: string; phone: string }>(merchantDraftKey),
+    [merchantDraftKey],
+  );
+  const initialChannelDraft = useMemo(
+    () =>
+      loadDraft<{
+        label: string;
+        kind: WhatsAppChannelKind;
+        senderPhone: string;
+        packageName: string;
+      }>(channelDraftKey),
+    [channelDraftKey],
+  );
+  const initialGlobalDraft = useMemo(
+    () =>
+      loadDraft<{
+        appVersionLabel: string;
+        supportWhatsApp: string;
+        announcementActive: boolean;
+        announcementLevel: AnnouncementLevel;
+        announcementText: string;
+        maintenanceMode: boolean;
+        maintenanceMessage: string;
+      }>(globalDraftKey),
+    [globalDraftKey],
+  );
+  const initialApkDraft = useMemo(
+    () => loadDraft<{ url: string }>(apkDraftKey),
+    [apkDraftKey],
+  );
+  const initialNotifyDrafts = useMemo(
+    () => loadDraft<Record<string, string>>(notifyDraftKey),
+    [notifyDraftKey],
+  );
+
   // Merchant activation form state
-  const [merchantName, setMerchantName] = useState('');
-  const [merchantPhone, setMerchantPhone] = useState('');
+  const [merchantName, setMerchantName] = useState(initialMerchantDraft?.name ?? '');
+  const [merchantPhone, setMerchantPhone] = useState(initialMerchantDraft?.phone ?? '');
   const [merchantPassword, setMerchantPassword] = useState('');
   const [showMerchantPassword, setShowMerchantPassword] = useState(false);
   const [merchantError, setMerchantError] = useState<string | null>(null);
@@ -133,27 +180,44 @@ export function LifetimeActivationCard({
   const [syncingMerchantId, setSyncingMerchantId] = useState<string | null>(null);
   const [verificationSent, setVerificationSent] = useState(false);
   const [isSendingVerification, setIsSendingVerification] = useState(false);
+  const [isCheckingVerification, setIsCheckingVerification] = useState(false);
+  const [resendCooldownSec, setResendCooldownSec] = useState(0);
+  const [devAuthSnapshot, setDevAuthSnapshot] = useState(() => {
+    const current = getCurrentDeveloperUser();
+    return {
+      signedIn: Boolean(current),
+      email: current?.email ?? '',
+      emailVerified: Boolean(current?.emailVerified),
+    };
+  });
   const [lastActivatedMerchant, setLastActivatedMerchant] = useState<MerchantAccount | null>(null);
   const [merchantSearch, setMerchantSearch] = useState('');
   const [revealedMerchantIds, setRevealedMerchantIds] = useState<Record<string, boolean>>({});
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [merchantDeleteTarget, setMerchantDeleteTarget] = useState<MerchantAccount | null>(null);
+  const [merchantPauseTarget, setMerchantPauseTarget] = useState<MerchantAccount | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  const devUser = getCurrentDeveloperUser();
-  const isDevEmailUnverified = Boolean(devUser && !devUser.emailVerified);
+  const isDevEmailUnverified = devAuthSnapshot.signedIn && !devAuthSnapshot.emailVerified;
+  const lastFocusCheckRef = useRef(0);
   const authStateRef = useRef(authState);
   authStateRef.current = authState;
 
   // Developer WhatsApp / WhatsApp Business channels state
   const [showAddChannelForm, setShowAddChannelForm] = useState(false);
-  const [channelLabel, setChannelLabel] = useState('');
-  const [channelKind, setChannelKind] = useState<WhatsAppChannelKind>('whatsapp_business');
-  const [channelSenderPhone, setChannelSenderPhone] = useState('');
-  const [channelPackage, setChannelPackage] = useState('');
+  const [channelLabel, setChannelLabel] = useState(initialChannelDraft?.label ?? '');
+  const [channelKind, setChannelKind] = useState<WhatsAppChannelKind>(
+    initialChannelDraft?.kind ?? 'whatsapp_business',
+  );
+  const [channelSenderPhone, setChannelSenderPhone] = useState(
+    initialChannelDraft?.senderPhone ?? '',
+  );
+  const [channelPackage, setChannelPackage] = useState(initialChannelDraft?.packageName ?? '');
   const [channelError, setChannelError] = useState<string | null>(null);
 
   // Direct APK download link state (shown on LoginView)
-  const [apkUrlInput, setApkUrlInput] = useState(authState.apkDownloadUrl || '');
+  const [apkUrlInput, setApkUrlInput] = useState(
+    initialApkDraft?.url ?? authState.apkDownloadUrl ?? '',
+  );
   const [apkUrlError, setApkUrlError] = useState<string | null>(null);
   const [qrModalOpen, setQrModalOpen] = useState(false);
   const [devUnlockPwd, setDevUnlockPwd] = useState('');
@@ -162,22 +226,36 @@ export function LifetimeActivationCard({
 
   // Global live developer broadcast & app control state
   const cachedGlobal = useMemo(() => loadCachedGlobalAppConfig(), []);
-  const [appVersionInput, setAppVersionInput] = useState(cachedGlobal.appVersionLabel);
-  const [supportWhatsAppInput, setSupportWhatsAppInput] = useState(cachedGlobal.supportWhatsApp);
-  const [announcementActive, setAnnouncementActive] = useState(cachedGlobal.announcementActive);
-  const [announcementLevel, setAnnouncementLevel] = useState<AnnouncementLevel>(
-    cachedGlobal.announcementLevel,
+  const [appVersionInput, setAppVersionInput] = useState(
+    initialGlobalDraft?.appVersionLabel ?? cachedGlobal.appVersionLabel,
   );
-  const [announcementText, setAnnouncementText] = useState(cachedGlobal.announcementText);
-  const [maintenanceMode, setMaintenanceMode] = useState(cachedGlobal.maintenanceMode);
-  const [maintenanceMessage, setMaintenanceMessage] = useState(cachedGlobal.maintenanceMessage);
+  const [supportWhatsAppInput, setSupportWhatsAppInput] = useState(
+    initialGlobalDraft?.supportWhatsApp ?? cachedGlobal.supportWhatsApp,
+  );
+  const [announcementActive, setAnnouncementActive] = useState(
+    initialGlobalDraft?.announcementActive ?? cachedGlobal.announcementActive,
+  );
+  const [announcementLevel, setAnnouncementLevel] = useState<AnnouncementLevel>(
+    initialGlobalDraft?.announcementLevel ?? cachedGlobal.announcementLevel,
+  );
+  const [announcementText, setAnnouncementText] = useState(
+    initialGlobalDraft?.announcementText ?? cachedGlobal.announcementText,
+  );
+  const [maintenanceMode, setMaintenanceMode] = useState(
+    initialGlobalDraft?.maintenanceMode ?? cachedGlobal.maintenanceMode,
+  );
+  const [maintenanceMessage, setMaintenanceMessage] = useState(
+    initialGlobalDraft?.maintenanceMessage ?? cachedGlobal.maintenanceMessage,
+  );
   const [publishedRevision, setPublishedRevision] = useState(cachedGlobal.configRevision);
   const [isPublishingGlobal, setIsPublishingGlobal] = useState(false);
   const [globalNotice, setGlobalNotice] = useState<string | null>(null);
 
   // Per-merchant remote command state
   const [commandBusyKey, setCommandBusyKey] = useState<string | null>(null);
-  const [notifyDraftByMerchant, setNotifyDraftByMerchant] = useState<Record<string, string>>({});
+  const [notifyDraftByMerchant, setNotifyDraftByMerchant] = useState<Record<string, string>>(
+    initialNotifyDrafts ?? {},
+  );
   const [openNotifyMerchantId, setOpenNotifyMerchantId] = useState<string | null>(null);
 
   const copyTimerRef = useRef<number | null>(null);
@@ -188,22 +266,113 @@ export function LifetimeActivationCard({
     void loadGlobalAppConfig()
       .then((remote) => {
         if (!remote) return;
-        setAppVersionInput(remote.appVersionLabel);
-        setSupportWhatsAppInput(remote.supportWhatsApp);
-        setAnnouncementActive(remote.announcementActive);
-        setAnnouncementLevel(remote.announcementLevel);
-        setAnnouncementText(remote.announcementText);
-        setMaintenanceMode(remote.maintenanceMode);
-        setMaintenanceMessage(remote.maintenanceMessage);
         setPublishedRevision(remote.configRevision);
-        if (remote.apkDownloadUrl) {
+        // Do not overwrite unsaved local developer broadcast drafts.
+        if (!loadDraft(globalDraftKey)) {
+          setAppVersionInput(remote.appVersionLabel);
+          setSupportWhatsAppInput(remote.supportWhatsApp);
+          setAnnouncementActive(remote.announcementActive);
+          setAnnouncementLevel(remote.announcementLevel);
+          setAnnouncementText(remote.announcementText);
+          setMaintenanceMode(remote.maintenanceMode);
+          setMaintenanceMessage(remote.maintenanceMessage);
+        }
+        if (remote.apkDownloadUrl && !loadDraft(apkDraftKey)) {
           setApkUrlInput(remote.apkDownloadUrl);
         }
       })
       .catch(() => {
         // Use cached defaults if offline or not yet published
       });
-  }, []);
+  }, [globalDraftKey, apkDraftKey]);
+
+  // Auto-save developer drafts locally (debounced, never saving passwords).
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      if (!merchantName.trim() && !merchantPhone.trim()) {
+        clearDraft(merchantDraftKey);
+      } else {
+        saveDraft(merchantDraftKey, { name: merchantName, phone: merchantPhone });
+      }
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [merchantName, merchantPhone, merchantDraftKey]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      if (!channelLabel.trim() && !channelSenderPhone.trim() && !channelPackage.trim()) {
+        clearDraft(channelDraftKey);
+      } else {
+        saveDraft(channelDraftKey, {
+          label: channelLabel,
+          kind: channelKind,
+          senderPhone: channelSenderPhone,
+          packageName: channelPackage,
+        });
+      }
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [channelLabel, channelKind, channelSenderPhone, channelPackage, channelDraftKey]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      if (apkUrlInput === (authState.apkDownloadUrl || '')) {
+        clearDraft(apkDraftKey);
+      } else {
+        saveDraft(apkDraftKey, { url: apkUrlInput });
+      }
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [apkUrlInput, authState.apkDownloadUrl, apkDraftKey]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const unchanged =
+        appVersionInput === cachedGlobal.appVersionLabel &&
+        supportWhatsAppInput === cachedGlobal.supportWhatsApp &&
+        announcementActive === cachedGlobal.announcementActive &&
+        announcementLevel === cachedGlobal.announcementLevel &&
+        announcementText === cachedGlobal.announcementText &&
+        maintenanceMode === cachedGlobal.maintenanceMode &&
+        maintenanceMessage === cachedGlobal.maintenanceMessage;
+      if (unchanged) {
+        clearDraft(globalDraftKey);
+      } else {
+        saveDraft(globalDraftKey, {
+          appVersionLabel: appVersionInput,
+          supportWhatsApp: supportWhatsAppInput,
+          announcementActive,
+          announcementLevel,
+          announcementText,
+          maintenanceMode,
+          maintenanceMessage,
+        });
+      }
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [
+    appVersionInput,
+    supportWhatsAppInput,
+    announcementActive,
+    announcementLevel,
+    announcementText,
+    maintenanceMode,
+    maintenanceMessage,
+    cachedGlobal,
+    globalDraftKey,
+  ]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const hasAny = Object.values(notifyDraftByMerchant).some((val) => val.trim().length > 0);
+      if (!hasAny) {
+        clearDraft(notifyDraftKey);
+      } else {
+        saveDraft(notifyDraftKey, notifyDraftByMerchant);
+      }
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [notifyDraftByMerchant, notifyDraftKey]);
 
   useEffect(() => {
     return () => {
@@ -248,14 +417,104 @@ export function LifetimeActivationCard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  useEffect(() => {
+    return subscribeToFirebaseAuth((user) => {
+      setDevAuthSnapshot({
+        signedIn: Boolean(user),
+        email: user?.email ?? '',
+        emailVerified: Boolean(user?.emailVerified),
+      });
+    });
+  }, []);
+
+  useEffect(() => {
+    if (resendCooldownSec <= 0) return;
+    const timer = window.setTimeout(() => {
+      setResendCooldownSec((prev) => Math.max(0, prev - 1));
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [resendCooldownSec]);
+
+  const handleCheckDevVerification = async (silent = false) => {
+    if (isCheckingVerification) return;
+    const user = getCurrentDeveloperUser();
+    if (!user) {
+      if (!silent) {
+        setMerchantCloudNotice('يرجى تسجيل الدخول بحساب المطور أولاً.');
+      }
+      return;
+    }
+    setIsCheckingVerification(true);
+    if (!silent) setMerchantCloudNotice(null);
+    try {
+      const verified = await refreshDeveloperEmailVerification();
+      setDevAuthSnapshot({
+        signedIn: true,
+        email: user.email ?? '',
+        emailVerified: verified,
+      });
+      if (verified) {
+        setVerificationSent(false);
+        setResendCooldownSec(0);
+        setMerchantCloudNotice(null);
+        onNotify('success', 'تم توثيق بريد المطور وتفعيل قاعدة البيانات السحابية بنجاح.');
+        await refreshMerchantsFromCloud(true);
+      } else if (!silent) {
+        setMerchantCloudNotice(
+          'لم يتم تأكيد التوثيق بعد. افتح رسالة التوثيق في بريدك (وتفقد مجلد Spam) واضغط على الرابط، ثم اضغط «تحقق الآن».',
+        );
+      }
+    } catch (error) {
+      if (!silent) {
+        setMerchantCloudNotice(
+          formatCloudErrorMessage(error, 'تعذر التحقق من حالة التوثيق حالياً. حاول مرة أخرى.'),
+        );
+      }
+    } finally {
+      setIsCheckingVerification(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!isDevEmailUnverified || !verificationSent) return;
+    const onFocusOrVisible = () => {
+      if (document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      if (now - lastFocusCheckRef.current < 10_000) return;
+      lastFocusCheckRef.current = now;
+      void handleCheckDevVerification(true);
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    return () => {
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isDevEmailUnverified, verificationSent]);
+
   const handleSendDevVerification = async () => {
-    if (isSendingVerification) return;
+    if (isSendingVerification || resendCooldownSec > 0) return;
     setIsSendingVerification(true);
     setMerchantCloudNotice(null);
     try {
-      await sendDeveloperEmailVerification();
+      const { alreadyVerified } = await sendDeveloperEmailVerification();
+      if (alreadyVerified) {
+        const user = getCurrentDeveloperUser();
+        setDevAuthSnapshot({
+          signedIn: Boolean(user),
+          email: user?.email ?? '',
+          emailVerified: true,
+        });
+        setVerificationSent(false);
+        setResendCooldownSec(0);
+        onNotify('success', 'بريد المطور موثّق بالفعل وتم تفعيل قاعدة البيانات السحابية.');
+        await refreshMerchantsFromCloud(true);
+        return;
+      }
       setVerificationSent(true);
-      onNotify('success', 'تم إرسال رابط التوثيق إلى بريد المطور. بعد الضغط عليه أعد تسجيل الدخول.');
+      setResendCooldownSec(30);
+      onNotify('success', 'تم إرسال رابط التوثيق إلى بريد المطور. بعد فتحه اضغط «تحقق الآن».');
     } catch (error) {
       setMerchantCloudNotice(
         formatCloudErrorMessage(error, 'تعذر إرسال رسالة التوثيق. حاول بعد قليل.'),
@@ -388,6 +647,7 @@ export function LifetimeActivationCard({
     setMerchantName('');
     setMerchantPhone('');
     setMerchantPassword('');
+    clearDraft(merchantDraftKey);
     setShowMerchantPassword(false);
   };
 
@@ -457,7 +717,7 @@ export function LifetimeActivationCard({
   const handleDeleteMerchant = async (merchant: MerchantAccount) => {
     const next = deleteMerchantAccount(authState, merchant.id);
     onAuthChange(next);
-    setConfirmDeleteId(null);
+    setMerchantDeleteTarget(null);
     if (lastActivatedMerchant?.id === merchant.id) {
       setLastActivatedMerchant(null);
     }
@@ -509,6 +769,7 @@ export function LifetimeActivationCard({
     setChannelLabel('');
     setChannelSenderPhone('');
     setChannelPackage('');
+    clearDraft(channelDraftKey);
     setShowAddChannelForm(false);
     onNotify('success', 'تمت إضافة حساب الواتساب بنجاح وأصبح جاهزاً لإرسال إشعارات التفعيل.');
   };
@@ -551,6 +812,7 @@ export function LifetimeActivationCard({
         currentDev.email || 'albsrym039@gmail.com',
       );
       setPublishedRevision(published.configRevision);
+      clearDraft(globalDraftKey);
       onNotify(
         'success',
         `تم نشر التحديث المباشر (#${published.configRevision}) — سيصل تلقائياً لجميع التجار فور اتصالهم بالإنترنت.`,
@@ -613,6 +875,7 @@ export function LifetimeActivationCard({
     }
     onAuthChange(res.state);
     setApkUrlInput(res.state.apkDownloadUrl);
+    clearDraft(apkDraftKey);
 
     const currentDev = getCurrentDeveloperUser();
     if (currentDev && currentDev.emailVerified) {
@@ -714,27 +977,44 @@ export function LifetimeActivationCard({
         </div>
 
         {isDevEmailUnverified && (
-          <div className="rounded-xl border border-amber-300/80 dark:border-amber-700/60 bg-amber-50/85 dark:bg-amber-950/35 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="rounded-xl border border-amber-300/80 dark:border-amber-700/60 bg-amber-50/85 dark:bg-amber-950/35 px-4 py-3 flex flex-col gap-3">
             <div className="flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200">
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
-              <div className="space-y-0.5">
+              <div className="space-y-1">
                 <p className="font-bold">يلزم توثيق بريد المطور لتفعيل قاعدة البيانات السحابية</p>
-                <p className="text-[11px] opacity-90">
+                <p className="text-[11px] opacity-90 leading-relaxed">
                   {verificationSent
-                    ? 'تم إرسال رابط التوثيق لبريدك. افتحه ثم أعد تسجيل الدخول بحساب المطور.'
-                    : 'تتحقق قواعد الحماية في Firestore من توثيق بريد المطور قبل السماح بإنشاء حسابات التجار السحابية.'}
+                    ? `تم إرسال رابط التوثيق إلى (${devAuthSnapshot.email || 'بريد المطور'}). افتح الرسالة (أو مجلد Spam) واضغط الرابط، ثم اضغط «تحقق الآن» لتفعيل إنشاء حسابات التجار السحابية فوراً.`
+                    : `تتحقق قواعد الحماية في Firestore من توثيق بريد المطور (${devAuthSnapshot.email || 'albsrym039@gmail.com'}) قبل السماح بإنشاء حسابات التجار السحابية.`}
                 </p>
               </div>
             </div>
-            <button
-              type="button"
-              disabled={isSendingVerification || verificationSent}
-              onClick={() => void handleSendDevVerification()}
-              className="btn-press inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold whitespace-nowrap disabled:opacity-60 self-start sm:self-center"
-            >
-              {isSendingVerification && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-              {verificationSent ? 'تم إرسال الرابط' : 'إرسال رابط التوثيق'}
-            </button>
+            <div className="flex flex-wrap items-center gap-2 sm:justify-end">
+              <button
+                type="button"
+                disabled={isSendingVerification || resendCooldownSec > 0}
+                onClick={() => void handleSendDevVerification()}
+                className="btn-press inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold whitespace-nowrap disabled:opacity-60"
+              >
+                {isSendingVerification && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {resendCooldownSec > 0
+                  ? `إعادة الإرسال (${resendCooldownSec}ث)`
+                  : verificationSent
+                    ? 'إعادة إرسال الرابط'
+                    : 'إرسال رابط التوثيق'}
+              </button>
+              <button
+                type="button"
+                disabled={isCheckingVerification}
+                onClick={() => void handleCheckDevVerification(false)}
+                className="btn-press inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg border border-amber-500/60 bg-white/85 dark:bg-navy-900 text-amber-900 dark:text-amber-200 hover:bg-amber-100/70 dark:hover:bg-amber-900/30 text-xs font-bold whitespace-nowrap disabled:opacity-60"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${isCheckingVerification ? 'animate-spin' : ''}`}
+                />
+                تحقق الآن
+              </button>
+            </div>
           </div>
         )}
 
@@ -960,7 +1240,6 @@ export function LifetimeActivationCard({
                 const isRevealed = Boolean(revealedMerchantIds[merchant.id]);
                 const isHighlighted = lastActivatedMerchant?.id === merchant.id;
                 const msg = buildMerchantWhatsAppMessage(merchant, businessName);
-                const isConfirmingDelete = confirmDeleteId === merchant.id;
 
                 return (
                   <div
@@ -1189,7 +1468,13 @@ export function LifetimeActivationCard({
                       <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="button"
-                          onClick={() => void handleToggleMerchantActive(merchant)}
+                          onClick={() => {
+                            if (merchant.active) {
+                              setMerchantPauseTarget(merchant);
+                            } else {
+                              void handleToggleMerchantActive(merchant);
+                            }
+                          }}
                           className={`btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold whitespace-nowrap ${
                             merchant.active
                               ? 'border-amber-300/80 dark:border-amber-700/60 bg-amber-50/70 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300 hover:bg-amber-100/70 dark:hover:bg-amber-950/50'
@@ -1200,33 +1485,15 @@ export function LifetimeActivationCard({
                           {merchant.active ? 'إيقاف الحساب' : 'إعادة تفعيل'}
                         </button>
 
-                        {isConfirmingDelete ? (
-                          <div className="inline-flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => void handleDeleteMerchant(merchant)}
-                              className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold whitespace-nowrap"
-                            >
-                              تأكيد الحذف
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteId(null)}
-                              className="px-2.5 py-1.5 rounded-lg border border-[#e4decf] dark:border-navy-700 text-xs font-medium text-slate-600 dark:text-[#96a7b9] whitespace-nowrap"
-                            >
-                              إلغاء
-                            </button>
-                          </div>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteId(merchant.id)}
-                            aria-label="حذف حساب التاجر"
-                            className="p-1.5 rounded-lg border border-rose-200/80 dark:border-rose-800/50 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          onClick={() => setMerchantDeleteTarget(merchant)}
+                          aria-label="حذف حساب التاجر"
+                          title="حذف محمي بتأكيد الكتابة"
+                          className="p-1.5 rounded-lg border border-rose-200/80 dark:border-rose-800/50 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
                       </div>
                     </div>
 
@@ -1859,6 +2126,47 @@ export function LifetimeActivationCard({
         businessName={businessName}
         onClose={() => setQrModalOpen(false)}
         onCopied={() => onNotify('success', 'تم نسخ رابط تسجيل الدخول بنجاح.')}
+      />
+      <ConfirmModal
+        open={Boolean(merchantPauseTarget)}
+        title="تأكيد إيقاف حساب التاجر"
+        description={
+          merchantPauseTarget
+            ? `سيؤدي إيقاف حساب "${merchantPauseTarget.name || merchantPauseTarget.phone}" (${merchantPauseTarget.phone}) إلى منع التاجر من استخدام التطبيق فور اتصاله بالإنترنت حتى إعادة التفعيل.`
+            : ''
+        }
+        confirmLabel="إيقاف الحساب"
+        variant="danger"
+        onConfirm={() => {
+          const target = merchantPauseTarget;
+          setMerchantPauseTarget(null);
+          if (target) {
+            void handleToggleMerchantActive(target);
+          }
+        }}
+        onCancel={() => setMerchantPauseTarget(null)}
+      />
+      <ConfirmModal
+        open={Boolean(merchantDeleteTarget)}
+        title="حذف حساب التاجر نهائياً"
+        description={
+          merchantDeleteTarget
+            ? merchantDeleteTarget.cloudSynced
+              ? `سيتم حذف حساب "${merchantDeleteTarget.name || merchantDeleteTarget.phone}" (${merchantDeleteTarget.phone}) محلياً ومن قاعدة البيانات السحابية (${merchantDeleteTarget.contactsCount ?? 0} عميل · ${merchantDeleteTarget.transactionsCount ?? 0} عملية).`
+              : `سيتم حذف حساب "${merchantDeleteTarget.name || merchantDeleteTarget.phone}" (${merchantDeleteTarget.phone}) من جهازك نهائياً.`
+            : ''
+        }
+        confirmLabel="حذف الحساب نهائياً"
+        variant="danger"
+        requireText="حذف"
+        requireTextLabel="لحماية حساب التاجر من الحذف بالخطأ، اكتب «حذف» للتأكيد:"
+        onConfirm={() => {
+          const target = merchantDeleteTarget;
+          if (target) {
+            void handleDeleteMerchant(target);
+          }
+        }}
+        onCancel={() => setMerchantDeleteTarget(null)}
       />
     </>
   );

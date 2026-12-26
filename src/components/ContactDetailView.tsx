@@ -35,6 +35,8 @@ interface ContactDetailViewProps {
   transactions: LedgerTransaction[];
   settings: LedgerSettings;
   isDemoMode?: boolean;
+  editProtected?: boolean;
+  deleteProtected?: boolean;
   onPrintStatement?: () => void;
   onBack: () => void;
   onEditContact: () => void;
@@ -55,6 +57,8 @@ export function ContactDetailView({
   transactions,
   settings,
   isDemoMode = false,
+  editProtected = false,
+  deleteProtected = false,
   onPrintStatement,
   onBack,
   onEditContact,
@@ -157,17 +161,29 @@ export function ContactDetailView({
             type="button"
             onClick={onEditContact}
             aria-label="تعديل بيانات الحساب"
-            className="p-2 rounded-lg border border-[#e4decf] dark:border-navy-700 bg-white dark:bg-navy-900 hover:bg-[#f7f5ef] dark:hover:bg-navy-800 text-slate-600 dark:text-[#b4c0ce] transition-colors"
+            title={editProtected ? 'محمي بالبصمة أو كلمة المرور — تعديل بيانات الحساب' : 'تعديل بيانات الحساب'}
+            className="relative p-2 rounded-lg border border-[#e4decf] dark:border-navy-700 bg-white dark:bg-navy-900 hover:bg-[#f7f5ef] dark:hover:bg-navy-800 text-slate-600 dark:text-[#b4c0ce] transition-colors"
           >
             <Edit3 className="w-4 h-4" />
+            {editProtected && (
+              <span className="absolute -top-1 -left-1 w-3.5 h-3.5 rounded-full bg-gold-500 text-navy-950 flex items-center justify-center shadow-sm">
+                <Lock className="w-2 h-2" />
+              </span>
+            )}
           </button>
           <button
             type="button"
             onClick={onDeleteContact}
             aria-label="حذف الحساب"
-            className="p-2 rounded-lg border border-[#e4decf] dark:border-navy-700 bg-white dark:bg-navy-900 hover:bg-rose-50 dark:hover:bg-rose-950/50 text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 transition-colors"
+            title={deleteProtected ? 'محمي بالبصمة أو كلمة المرور وتأكيد الحذف — حذف الحساب' : 'حذف الحساب (يتطلب تأكيد)'}
+            className="relative p-2 rounded-lg border border-[#e4decf] dark:border-navy-700 bg-white dark:bg-navy-900 hover:bg-rose-50 dark:hover:bg-rose-950/50 text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 transition-colors"
           >
             <Trash2 className="w-4 h-4" />
+            {deleteProtected && (
+              <span className="absolute -top-1 -left-1 w-3.5 h-3.5 rounded-full bg-rose-600 text-white flex items-center justify-center shadow-sm">
+                <Lock className="w-2 h-2" />
+              </span>
+            )}
           </button>
         </div>
       </div>

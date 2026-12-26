@@ -1,5 +1,5 @@
-import { useEffect } from 'react';
-import { AlertTriangle, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { AlertTriangle, ShieldAlert, X } from 'lucide-react';
 
 interface ConfirmModalProps {
   open: boolean;
@@ -8,6 +8,8 @@ interface ConfirmModalProps {
   confirmLabel?: string;
   cancelLabel?: string;
   variant?: 'danger' | 'primary';
+  requireText?: string;
+  requireTextLabel?: string;
   onConfirm: () => void;
   onCancel: () => void;
 }
@@ -19,11 +21,18 @@ export function ConfirmModal({
   confirmLabel = 'تأكيد',
   cancelLabel = 'إلغاء',
   variant = 'danger',
+  requireText,
+  requireTextLabel,
   onConfirm,
   onCancel,
 }: ConfirmModalProps) {
+  const [typedValue, setTypedValue] = useState('');
+
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setTypedValue('');
+      return;
+    }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onCancel();
     };
@@ -32,6 +41,10 @@ export function ConfirmModal({
   }, [open, onCancel]);
 
   if (!open) return null;
+
+  const expected = requireText?.trim() ?? '';
+  const needsTyping = expected.length > 0;
+  const isConfirmedMatch = !needsTyping || typedValue.trim() === expected;
 
   return (
     <div
@@ -69,9 +82,31 @@ export function ConfirmModal({
           </button>
         </div>
 
-        <p className="text-sm text-slate-600 dark:text-[#b4c0ce] leading-relaxed mb-6">
+        <p className="text-sm text-slate-600 dark:text-[#b4c0ce] leading-relaxed mb-5">
           {description}
         </p>
+
+        {needsTyping && (
+          <div className="mb-6 rounded-xl border border-rose-200/80 dark:border-rose-800/60 bg-rose-50/70 dark:bg-rose-950/30 p-3.5 space-y-2">
+            <label
+              htmlFor="confirm-modal-typed-input"
+              className="flex items-center gap-1.5 text-xs font-semibold text-rose-800 dark:text-rose-200"
+            >
+              <ShieldAlert className="w-4 h-4 shrink-0 text-rose-600 dark:text-rose-400" />
+              {requireTextLabel || `للحماية من الحذف بالخطأ، اكتب «${expected}» للتأكيد:`}
+            </label>
+            <input
+              id="confirm-modal-typed-input"
+              type="text"
+              autoFocus
+              value={typedValue}
+              onChange={(e) => setTypedValue(e.target.value)}
+              placeholder={expected}
+              autoComplete="off"
+              className="w-full rounded-lg border border-rose-300 dark:border-rose-700/70 bg-white dark:bg-navy-950 px-3 py-2 text-sm text-navy-900 dark:text-[#f4f1e8] focus:outline-none focus:ring-2 focus:ring-rose-500/40"
+            />
+          </div>
+        )}
 
         <div className="flex items-center justify-end gap-3">
           <button
@@ -83,8 +118,9 @@ export function ConfirmModal({
           </button>
           <button
             type="button"
+            disabled={!isConfirmedMatch}
             onClick={onConfirm}
-            className={`px-4 py-2 rounded-lg text-sm transition-colors whitespace-nowrap shrink-0 ${
+            className={`px-4 py-2 rounded-lg text-sm transition-colors whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed ${
               variant === 'danger'
                 ? 'bg-rose-600 hover:bg-rose-700 text-white font-medium'
                 : 'bg-gold-500 hover:bg-gold-400 text-navy-950 font-semibold'

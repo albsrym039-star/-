@@ -136,13 +136,43 @@ export async function signInDeveloperWithFirebase(
   return result.user;
 }
 
-export async function sendDeveloperEmailVerification(): Promise<void> {
+export async function sendDeveloperEmailVerification(): Promise<{ alreadyVerified: boolean }> {
   const user = developerAuth.currentUser;
   if (!user) {
     throw new Error('يرجى تسجيل الدخول بحساب المطور أولاً.');
   }
-  if (user.emailVerified) return;
-  await sendEmailVerification(user);
+  await user.reload();
+  if (user.emailVerified) {
+    await user.getIdToken(true);
+    return { alreadyVerified: true };
+  }
+  try {
+    await sendEmailVerification(user);
+    return { alreadyVerified: false };
+  } catch (error) {
+    const code = getFirebaseErrorCode(error);
+    if (code === 'auth/too-many-requests') {
+      throw new Error('تم إرسال عدة طلبات مؤخراً. انتظر دقيقة أو تفقد مجلد الرسائل غير المرغوب فيها (Spam).');
+    }
+    if (code === 'auth/network-request-failed') {
+      throw new Error('تعذر الاتصال بالإنترنت لإرسال رابط التوثيق.');
+    }
+    throw error;
+  }
+}
+
+export async function refreshDeveloperEmailVerification(): Promise<boolean> {
+  const user = developerAuth.currentUser;
+  if (!user) {
+    throw new Error('يرجى تسجيل الدخول بحساب المطور أولاً.');
+  }
+  await user.reload();
+  if (user.emailVerified) {
+    // Refresh the JWT so Firestore security rules immediately observe email_verified: true.
+    await user.getIdToken(true);
+    return true;
+  }
+  return false;
 }
 
 export async function signOutDeveloperFirebase(): Promise<void> {

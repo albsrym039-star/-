@@ -31,6 +31,7 @@ import {
   todayISO,
 } from '../lib/format';
 import { formatAmountInput, parseAmountInput } from '../lib/amountText';
+import { buildDraftKey, clearDraft, loadDraft, saveDraft } from '../lib/autoSaveDraft';
 import { AmountInput } from './AmountInput';
 
 export interface SingleTransactionInput {
@@ -60,6 +61,7 @@ export interface InstallmentPlanInput {
 
 interface TransactionModalProps {
   open: boolean;
+  scopeKey?: string;
   contacts: Contact[];
   defaultContactId?: string | null;
   defaultType?: TransactionType;
@@ -159,6 +161,7 @@ function LiveClockText() {
 
 export function TransactionModal({
   open,
+  scopeKey,
   contacts,
   defaultContactId,
   defaultType = 'debit',
@@ -188,13 +191,19 @@ export function TransactionModal({
   const [firstDueDate, setFirstDueDate] = useState(addDaysISO(todayISO(), 30));
 
   const [error, setError] = useState('');
+  const [draftRestored, setDraftRestored] = useState(false);
   const wasOpenRef = useRef(false);
   const lastEditingIdRef = useRef<string | null>(null);
+  const draftHydratedRef = useRef(false);
+
+  const draftKey = buildDraftKey(`tx_modal_${editingTransaction?.id ?? 'new'}`, scopeKey);
 
   useEffect(() => {
     if (!open) {
       wasOpenRef.current = false;
       lastEditingIdRef.current = null;
+      draftHydratedRef.current = false;
+      setDraftRestored(false);
       return;
     }
 
@@ -206,17 +215,72 @@ export function TransactionModal({
     wasOpenRef.current = true;
     lastEditingIdRef.current = editingId;
 
+    const today = todayISO();
+    const saved = loadDraft<{
+      contactId: string;
+      operationKind: OperationKind;
+      amount: string;
+      description: string;
+      date: string;
+      paymentMethod: PaymentMethod;
+      reference: string;
+      notes: string;
+      installmentCount: string;
+      intervalDays: string;
+      firstDueDate: string;
+    }>(draftKey);
+    const hasSavedDraft = Boolean(
+      saved &&
+        (saved.amount.trim() ||
+          saved.description.trim() ||
+          saved.reference.trim() ||
+          saved.notes.trim()),
+    );
+
     if (editingTransaction) {
-      setContactId(editingTransaction.contactId);
-      setOperationKind(getTransactionOperationKind(editingTransaction));
-      setAmount(formatAmountInput(String(editingTransaction.amount)));
-      setDescription(editingTransaction.description);
-      setDate(editingTransaction.date);
-      setPaymentMethod(editingTransaction.paymentMethod);
-      setReference(editingTransaction.reference ?? '');
-      setNotes(editingTransaction.notes ?? '');
+      if (saved && hasSavedDraft) {
+        setContactId(saved.contactId || editingTransaction.contactId);
+        setOperationKind(saved.operationKind || getTransactionOperationKind(editingTransaction));
+        setAmount(formatAmountInput(saved.amount));
+        setDescription(saved.description);
+        setDate(saved.date || editingTransaction.date);
+        setPaymentMethod(saved.paymentMethod || editingTransaction.paymentMethod);
+        setReference(saved.reference);
+        setNotes(saved.notes);
+        setDraftRestored(true);
+      } else {
+        setContactId(editingTransaction.contactId);
+        setOperationKind(getTransactionOperationKind(editingTransaction));
+        setAmount(formatAmountInput(String(editingTransaction.amount)));
+        setDescription(editingTransaction.description);
+        setDate(editingTransaction.date);
+        setPaymentMethod(editingTransaction.paymentMethod);
+        setReference(editingTransaction.reference ?? '');
+        setNotes(editingTransaction.notes ?? '');
+        setDraftRestored(false);
+      }
+    } else if (!defaultAmount && !defaultDescription && saved && hasSavedDraft) {
+      setContactId(
+        defaultContactId && contacts.some((c) => c.id === defaultContactId)
+          ? defaultContactId
+          : saved.contactId || contacts[0]?.id || '',
+      );
+      setOperationKind(
+        saved.operationKind ||
+          defaultOperationKind ||
+          (defaultType === 'debit' ? 'for_you_debt' : 'for_you_payment'),
+      );
+      setAmount(formatAmountInput(saved.amount));
+      setDescription(saved.description);
+      setDate(saved.date || today);
+      setPaymentMethod(saved.paymentMethod || 'cash');
+      setReference(saved.reference);
+      setNotes(saved.notes);
+      setInstallmentCount(saved.installmentCount || '4');
+      setIntervalDays(saved.intervalDays || '30');
+      setFirstDueDate(saved.firstDueDate || addDaysISO(today, Math.max(1, defaultDueDays || 30)));
+      setDraftRestored(true);
     } else {
-      const today = todayISO();
       const initialKind: OperationKind =
         defaultOperationKind ??
         (defaultType === 'debit' ? 'for_you_debt' : 'for_you_payment');
@@ -235,7 +299,9 @@ export function TransactionModal({
       setInstallmentCount('4');
       setIntervalDays('30');
       setFirstDueDate(addDaysISO(today, Math.max(1, defaultDueDays || 30)));
+      setDraftRestored(false);
     }
+    draftHydratedRef.current = true;
     setError('');
   }, [
     open,
@@ -247,6 +313,60 @@ export function TransactionModal({
     defaultDescription,
     contacts,
     defaultDueDays,
+    draftKey,
+  ]);
+
+  useEffect(() => {
+    if (!open || !draftHydratedRef.current) return;
+    const hasContent = Boolean(
+      amount.trim() || description.trim() || reference.trim() || notes.trim(),
+    );
+    const matchesOriginal = editingTransaction
+      ? contactId === editingTransaction.contactId &&
+        operationKind === getTransactionOperationKind(editingTransaction) &&
+        amount === formatAmountInput(String(editingTransaction.amount)) &&
+        description === editingTransaction.description &&
+        date === editingTransaction.date &&
+        paymentMethod === editingTransaction.paymentMethod &&
+        reference === (editingTransaction.reference ?? '') &&
+        notes === (editingTransaction.notes ?? '')
+      : !hasContent;
+
+    const timer = window.setTimeout(() => {
+      if (matchesOriginal) {
+        clearDraft(draftKey);
+      } else {
+        saveDraft(draftKey, {
+          contactId,
+          operationKind,
+          amount,
+          description,
+          date,
+          paymentMethod,
+          reference,
+          notes,
+          installmentCount,
+          intervalDays,
+          firstDueDate,
+        });
+      }
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [
+    open,
+    draftKey,
+    editingTransaction,
+    contactId,
+    operationKind,
+    amount,
+    description,
+    date,
+    paymentMethod,
+    reference,
+    notes,
+    installmentCount,
+    intervalDays,
+    firstDueDate,
   ]);
 
   useEffect(() => {
@@ -353,6 +473,8 @@ export function TransactionModal({
           installments: schedule,
         });
       }
+      clearDraft(draftKey);
+      setDraftRestored(false);
       onClose();
       return;
     }
@@ -371,6 +493,8 @@ export function TransactionModal({
       reference: reference.trim() || undefined,
       notes: notes.trim() || undefined,
     });
+    clearDraft(draftKey);
+    setDraftRestored(false);
     onClose();
   };
 
@@ -408,6 +532,43 @@ export function TransactionModal({
             <X className="w-4 h-4" />
           </button>
         </div>
+
+        {draftRestored && (
+          <div className="px-6 py-2 bg-emerald-50/80 dark:bg-emerald-950/30 border-b border-emerald-200/70 dark:border-emerald-800/50 flex items-center justify-between gap-2 text-[11px] text-emerald-800 dark:text-emerald-300 shrink-0">
+            <span>تم استرجاع مسودة العملية المحفوظة تلقائياً.</span>
+            <button
+              type="button"
+              onClick={() => {
+                clearDraft(draftKey);
+                const today = todayISO();
+                if (editingTransaction) {
+                  setContactId(editingTransaction.contactId);
+                  setOperationKind(getTransactionOperationKind(editingTransaction));
+                  setAmount(formatAmountInput(String(editingTransaction.amount)));
+                  setDescription(editingTransaction.description);
+                  setDate(editingTransaction.date);
+                  setPaymentMethod(editingTransaction.paymentMethod);
+                  setReference(editingTransaction.reference ?? '');
+                  setNotes(editingTransaction.notes ?? '');
+                } else {
+                  setAmount('');
+                  setDescription('');
+                  setReference('');
+                  setNotes('');
+                  setDate(today);
+                  setPaymentMethod('cash');
+                  setInstallmentCount('4');
+                  setIntervalDays('30');
+                  setFirstDueDate(addDaysISO(today, Math.max(1, defaultDueDays || 30)));
+                }
+                setDraftRestored(false);
+              }}
+              className="font-bold underline hover:opacity-80"
+            >
+              مسح المسودة
+            </button>
+          </div>
+        )}
 
         <form onSubmit={handleSubmit} className="modal-scroll p-5 sm:p-6 space-y-4 overflow-y-auto">
           {error && (

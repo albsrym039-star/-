@@ -304,6 +304,8 @@ export default function App() {
     description: string;
     confirmLabel?: string;
     variant?: 'danger' | 'primary';
+    requireText?: string;
+    requireTextLabel?: string;
     onConfirm: () => void;
   } | null>(null);
 
@@ -1347,6 +1349,8 @@ export default function App() {
               : `هل أنت متأكد من حذف حساب "${contact.name}"؟`,
           confirmLabel: 'حذف الحساب',
           variant: 'danger',
+          requireText: 'حذف',
+          requireTextLabel: 'للحماية من الحذف بالخطأ، اكتب «حذف» لتأكيد حذف الحساب:',
           onConfirm: () => {
             setConfirmState(null);
             void (async () => {
@@ -1564,33 +1568,59 @@ export default function App() {
     }
   };
 
+  const handleRequestEditTransaction = (tx: LedgerTransaction) => {
+    runProtectedAction(
+      'edit_contact',
+      'التحقق قبل تعديل العملية',
+      `أدخل بصمة الإصبع أو كلمة مرور الحماية لتعديل العملية "${tx.description}"`,
+      () => {
+        setTxModalState({ open: true, editing: tx });
+      },
+    );
+  };
+
   const handleRequestDeleteTransaction = (tx: LedgerTransaction) => {
     const currentDb = databaseRef.current;
     if (!currentDb) return;
-    setConfirmState({
-      open: true,
-      title: 'حذف العملية المالية',
-      description: `هل تريد حذف العملية "${tx.description}" بقيمة ${roundMoney(tx.amount)} ${currentDb.settings.currencySymbol}؟`,
-      confirmLabel: 'حذف العملية',
-      variant: 'danger',
-      onConfirm: () => {
-        setConfirmState(null);
-        const latestDb = databaseRef.current;
-        if (!latestDb) return;
-        void persistDatabase({
-          ...latestDb,
-          transactions: latestDb.transactions.filter((item) => item.id !== tx.id),
+    runProtectedAction(
+      'delete_contact',
+      'التحقق قبل حذف العملية',
+      `أدخل بصمة الإصبع أو كلمة مرور الحماية لحذف العملية "${tx.description}"`,
+      () => {
+        const latestBeforeConfirm = databaseRef.current;
+        if (!latestBeforeConfirm) return;
+        const contactName = latestBeforeConfirm.contacts.find((c) => c.id === tx.contactId)?.name;
+        setConfirmState({
+          open: true,
+          title: 'حذف العملية المالية',
+          description: contactName
+            ? `هل تريد حذف العملية "${tx.description}" بقيمة ${roundMoney(tx.amount)} ${latestBeforeConfirm.settings.currencySymbol} من حساب "${contactName}"؟`
+            : `هل تريد حذف العملية "${tx.description}" بقيمة ${roundMoney(tx.amount)} ${latestBeforeConfirm.settings.currencySymbol}؟`,
+          confirmLabel: 'حذف العملية',
+          variant: 'danger',
+          onConfirm: () => {
+            setConfirmState(null);
+            const latestDb = databaseRef.current;
+            if (!latestDb) return;
+            void persistDatabase({
+              ...latestDb,
+              transactions: latestDb.transactions.filter((item) => item.id !== tx.id),
+            });
+            pushToast('success', 'تم حذف العملية وإعادة حساب الرصيد.');
+          },
         });
-        pushToast('success', 'تم حذف العملية وإعادة حساب الرصيد.');
       },
-    });
+    );
   };
 
   // Settings & Backup handlers
-  const handleSaveSettings = (nextSettings: LedgerSettings) => {
-    if (!database) return;
-    void persistDatabase({ ...database, settings: nextSettings });
-    pushToast('success', 'تم حفظ إعدادات النشاط والتذكير.');
+  const handleSaveSettings = (nextSettings: LedgerSettings, options?: { silent?: boolean }) => {
+    const currentDb = databaseRef.current;
+    if (!currentDb) return;
+    void persistDatabase({ ...currentDb, settings: nextSettings });
+    if (!options?.silent) {
+      pushToast('success', 'تم حفظ إعدادات النشاط والتذكير.');
+    }
   };
 
   const handleCreateSnapshot = (reason: string) => {
@@ -1933,7 +1963,10 @@ export default function App() {
   }, [database, activeMerchant, devSession, authState.mastercardNumber]);
 
   const handleSaveMerchantProfile = useCallback(
-    (profile: { businessName: string; businessPhone: string; mastercardNumber: string }) => {
+    (
+      profile: { businessName: string; businessPhone: string; mastercardNumber: string },
+      options?: { silent?: boolean },
+    ) => {
       const currentDb = databaseRef.current;
       if (!currentDb) return;
       const nextSettings: LedgerSettings = {
@@ -1943,7 +1976,9 @@ export default function App() {
         mastercardNumber: profile.mastercardNumber.trim(),
       };
       void persistDatabase({ ...currentDb, settings: nextSettings }).then(() => {
-        pushToast('success', 'تم حفظ معلومات التاجر بنجاح ومزامنتها تلقائياً.');
+        if (!options?.silent) {
+          pushToast('success', 'تم حفظ معلومات التاجر بنجاح ومزامنتها تلقائياً.');
+        }
       });
     },
     [persistDatabase, pushToast],
@@ -2578,6 +2613,8 @@ export default function App() {
               transactions={selectedTransactions}
               settings={database.settings}
               isDemoMode={isDemoSession}
+              editProtected={isActionProtected(securityConfig, 'edit_contact')}
+              deleteProtected={isActionProtected(securityConfig, 'delete_contact')}
               onPrintStatement={
                 isDemoSession
                   ? () =>
@@ -2610,7 +2647,7 @@ export default function App() {
                   description: defaultDesc,
                 })
               }
-              onEditTransaction={(tx) => setTxModalState({ open: true, editing: tx })}
+              onEditTransaction={handleRequestEditTransaction}
               onDeleteTransaction={handleRequestDeleteTransaction}
               onOpenReminder={() => handleOpenReminder(selectedSummary)}
             />
@@ -2657,7 +2694,7 @@ export default function App() {
               contacts={database.contacts}
               settings={database.settings}
               onAddTransaction={(type = 'debit') => setTxModalState({ open: true, type })}
-              onEditTransaction={(tx) => setTxModalState({ open: true, editing: tx })}
+              onEditTransaction={handleRequestEditTransaction}
               onDeleteTransaction={handleRequestDeleteTransaction}
               onOpenContact={(id) => {
                 setSelectedContactId(id);
@@ -2677,6 +2714,7 @@ export default function App() {
           ) : activePage === 'security' ? (
             <SecurityView
               config={securityConfig}
+              scopeKey={activeScopeKey}
               merchantName={activeMerchant?.name}
               merchantProfile={{
                 businessName: database.settings.businessName,
@@ -2799,6 +2837,7 @@ export default function App() {
       {/* Modals */}
       <ContactModal
         open={contactModalOpen}
+        scopeKey={activeScopeKey}
         editingContact={editingContact}
         initialDraft={contactModalDraft}
         currencyCode={database.settings.currencyCode}
@@ -2827,6 +2866,7 @@ export default function App() {
 
       <TransactionModal
         open={txModalState.open}
+        scopeKey={activeScopeKey}
         contacts={database.contacts}
         defaultContactId={txModalState.contactId}
         defaultType={txModalState.type}
@@ -2861,6 +2901,8 @@ export default function App() {
           description={confirmState.description}
           confirmLabel={confirmState.confirmLabel}
           variant={confirmState.variant}
+          requireText={confirmState.requireText}
+          requireTextLabel={confirmState.requireTextLabel}
           onConfirm={confirmState.onConfirm}
           onCancel={() => setConfirmState(null)}
         />

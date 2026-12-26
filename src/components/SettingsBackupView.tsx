@@ -46,7 +46,7 @@ interface SettingsBackupViewProps {
   healthReport: SystemHealthReport | null;
   handledErrors: HandledErrorEvent[];
   snapshots: RecoverySnapshot[];
-  onSaveSettings: (next: LedgerSettings) => void;
+  onSaveSettings: (next: LedgerSettings, options?: { silent?: boolean }) => void;
   onCreateSnapshot: (reason: string) => void;
   onRestoreSnapshot: (snap: RecoverySnapshot) => void;
   onDeleteSnapshot: (id: string) => void;
@@ -117,6 +117,8 @@ export function SettingsBackupView({
   const [importError, setImportError] = useState('');
   const [isExportingPdf, setIsExportingPdf] = useState(false);
   const [isParsingImport, setIsParsingImport] = useState(false);
+  const [autoSavedAt, setAutoSavedAt] = useState<string | null>(null);
+  const lastSavedJsonRef = useRef<string>('');
   const fileInputRef = useRef<HTMLInputElement>(null);
   const templateTextareaRef = useRef<HTMLTextAreaElement>(null);
 
@@ -200,8 +202,11 @@ export function SettingsBackupView({
     });
   };
 
-  const handleSubmitSettings = (e: FormEvent) => {
-    e.preventDefault();
+  const buildSettingsPayload = (): { ok: true; settings: LedgerSettings } | { ok: false } => {
+    const cleanMastercard = toAsciiDigits(mastercardNumber).replace(/[^\d]/g, '').slice(0, 10);
+    if (cleanMastercard && cleanMastercard.length !== 10) {
+      return { ok: false };
+    }
     const curr = CURRENCIES.find((c) => c.code === currencyCode) ?? CURRENCIES[0];
     const days = Math.max(0, Math.min(365, Math.floor(Number(defaultDueDays) || 0)));
     const unifiedNewDebt = reminderTemplate.trim() || DEFAULT_REMINDER_TEMPLATE;
@@ -210,33 +215,75 @@ export function SettingsBackupView({
     const unifiedSent = paymentSentTemplate.trim() || DEFAULT_PAYMENT_SENT_TEMPLATE;
     const unifiedNewDebtOnYou = newDebtOnYouTemplate.trim() || DEFAULT_NEW_DEBT_ON_YOU_TEMPLATE;
 
-    const cleanMastercard = toAsciiDigits(mastercardNumber).replace(/[^\d]/g, '').slice(0, 10);
-    if (cleanMastercard && cleanMastercard.length !== 10) {
+    return {
+      ok: true,
+      settings: {
+        ...database.settings,
+        businessName: businessName.trim() || 'دفتر الديون الذكي',
+        ownerName: ownerName.trim(),
+        businessPhone: businessPhone.trim(),
+        businessAddress: businessAddress.trim(),
+        currencyCode: curr.code,
+        currencySymbol: curr.symbol,
+        defaultDueDays: days,
+        mastercardNumber: cleanMastercard,
+        reminderTemplate: unifiedNewDebt,
+        smsReminderTemplate: unifiedNewDebt,
+        dueReminderTemplate: unifiedDue,
+        smsDueReminderTemplate: unifiedDue,
+        paymentReceivedTemplate: unifiedReceived,
+        smsPaymentReceivedTemplate: unifiedReceived,
+        paymentSentTemplate: unifiedSent,
+        smsPaymentSentTemplate: unifiedSent,
+        newDebtOnYouTemplate: unifiedNewDebtOnYou,
+        smsNewDebtOnYouTemplate: unifiedNewDebtOnYou,
+      },
+    };
+  };
+
+  useEffect(() => {
+    const built = buildSettingsPayload();
+    if (!built.ok) return;
+    const candidateJson = JSON.stringify(built.settings);
+    const currentJson = JSON.stringify(database.settings);
+    if (candidateJson === currentJson || candidateJson === lastSavedJsonRef.current) return;
+
+    const timer = window.setTimeout(() => {
+      lastSavedJsonRef.current = candidateJson;
+      onSaveSettings(built.settings, { silent: true });
+      setAutoSavedAt(
+        new Date().toLocaleTimeString('ar-IQ', { hour: '2-digit', minute: '2-digit' }),
+      );
+    }, 1100);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    businessName,
+    ownerName,
+    businessPhone,
+    businessAddress,
+    currencyCode,
+    defaultDueDays,
+    mastercardNumber,
+    reminderTemplate,
+    dueReminderTemplate,
+    paymentReceivedTemplate,
+    paymentSentTemplate,
+    newDebtOnYouTemplate,
+  ]);
+
+  const handleSubmitSettings = (e: FormEvent) => {
+    e.preventDefault();
+    const built = buildSettingsPayload();
+    if (!built.ok) {
       onNotify('error', 'رقم حساب ماستر كارد يجب أن يتكون من 10 أرقام بالضبط.');
       return;
     }
-
-    onSaveSettings({
-      ...database.settings,
-      businessName: businessName.trim() || 'دفتر الديون الذكي',
-      ownerName: ownerName.trim(),
-      businessPhone: businessPhone.trim(),
-      businessAddress: businessAddress.trim(),
-      currencyCode: curr.code,
-      currencySymbol: curr.symbol,
-      defaultDueDays: days,
-      mastercardNumber: cleanMastercard,
-      reminderTemplate: unifiedNewDebt,
-      smsReminderTemplate: unifiedNewDebt,
-      dueReminderTemplate: unifiedDue,
-      smsDueReminderTemplate: unifiedDue,
-      paymentReceivedTemplate: unifiedReceived,
-      smsPaymentReceivedTemplate: unifiedReceived,
-      paymentSentTemplate: unifiedSent,
-      smsPaymentSentTemplate: unifiedSent,
-      newDebtOnYouTemplate: unifiedNewDebtOnYou,
-      smsNewDebtOnYouTemplate: unifiedNewDebtOnYou,
-    });
+    lastSavedJsonRef.current = JSON.stringify(built.settings);
+    onSaveSettings(built.settings);
+    setAutoSavedAt(
+      new Date().toLocaleTimeString('ar-IQ', { hour: '2-digit', minute: '2-digit' }),
+    );
   };
 
   const handleExportPDF = async () => {
@@ -912,7 +959,17 @@ export function SettingsBackupView({
           </div>
         </div>
 
-        <div className="flex justify-end">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p className="text-[11px] text-slate-500 dark:text-[#8ea0b3] inline-flex items-center gap-1.5">
+            {autoSavedAt ? (
+              <>
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                تم الحفظ تلقائياً الساعة {autoSavedAt}
+              </>
+            ) : (
+              'يتم حفظ أي تعديل في الإعدادات تلقائياً فور التوقف عن الكتابة.'
+            )}
+          </p>
           <button
             type="submit"
             className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-gold-500 hover:bg-gold-400 text-navy-950 font-semibold text-sm font-medium transition-colors"
