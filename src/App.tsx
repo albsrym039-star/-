@@ -848,6 +848,22 @@ export default function App() {
     });
   }, []);
 
+  // Automatically request Persistent Storage protection on app startup (and after auth loads)
+  // so IndexedDB & OPFS are shielded from automatic browser/OS cleanup whenever supported.
+  useEffect(() => {
+    if (!loadedScopeKey || isDemoSession) return;
+    let active = true;
+    void requestPersistentStorage().then((granted) => {
+      if (!active) return;
+      if (granted && activePageRef.current === 'settings' && databaseRef.current) {
+        void refreshDiagnostics(databaseRef.current, loadedScopeKey);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [isDemoSession, loadedScopeKey, refreshDiagnostics]);
+
   // Clean up any pending debounced cloud sync timer on unmount.
   useEffect(() => {
     return () => {
@@ -1743,11 +1759,17 @@ export default function App() {
       try {
         const granted = await requestPersistentStorage();
         const latestDb = databaseRef.current ?? currentDb;
+        if (granted) {
+          void saveOpfsBackup(latestDb, scope).catch(() => {});
+        }
         await refreshDiagnostics(latestDb, scope);
         if (granted) {
-          pushToast('success', 'تم تفعيل التخزين الدائم بنجاح — لن يقوم المتصفح بمسح البيانات تلقائياً.');
+          pushToast('success', 'تم تفعيل حماية التخزين الدائم بنجاح — لن يقوم الجهاز بمسح البيانات تلقائياً.');
         } else {
-          pushToast('info', 'لم يمنح المتصفح صلاحية التخزين الدائم حالياً. يمكنك الاحتفاظ بنسخة PDF احتياطية.');
+          pushToast(
+            'info',
+            'لم يمنح المتصفح صلاحية التخزين الدائم حالياً (غالباً داخل المعاينة المدمجة أو قبل تثبيت التطبيق). ثبّت التطبيق كـ PWA/APK لتفعيلها تلقائياً.',
+          );
         }
       } catch (err) {
         recordHandledError('storage', err);

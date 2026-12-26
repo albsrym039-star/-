@@ -652,11 +652,18 @@ export async function getStoragePersistenceStatus(): Promise<boolean> {
 
 export async function requestPersistentStorage(): Promise<boolean> {
   try {
-    if (typeof navigator !== 'undefined' && navigator.storage?.persist) {
+    if (typeof navigator === 'undefined' || !navigator.storage) {
+      return false;
+    }
+    if (navigator.storage.persisted) {
+      const alreadyPersisted = await navigator.storage.persisted();
+      if (alreadyPersisted) return true;
+    }
+    if (navigator.storage.persist) {
       return await navigator.storage.persist();
     }
   } catch {
-    // ignore
+    // ignore restricted browser/iframe contexts
   }
   return false;
 }
