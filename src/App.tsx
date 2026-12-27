@@ -114,6 +114,12 @@ import { DemoUpgradeModal } from './components/DemoUpgradeModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { PWAStatusBanner } from './components/PWAStatusBanner';
 import {
+  BUILT_IN_APP_VERSION,
+  hasNewerAppVersion,
+  loadSeenVersionState,
+  saveSeenVersionState,
+} from './lib/appVersion';
+import {
   hasLegacyPlaintextDeveloperAuth,
   loadAppAuthState,
   logoutApp,
@@ -948,6 +954,9 @@ export default function App() {
       });
   }, [activeMerchant, activeScopeKey, loadedScopeKey, merchantFirebaseUser, pushToast, resetWorkspaceUiState]);
 
+  // Track app version update badge on the install/update icon
+  const [seenVersion, setSeenVersion] = useState(() => loadSeenVersionState());
+
   // Live listener for global developer updates (APK URL, broadcast banner, maintenance mode, support WhatsApp)
   const lastGlobalRevisionRef = useRef(globalConfig.configRevision);
   useEffect(() => {
@@ -955,6 +964,23 @@ export default function App() {
       const prevRev = lastGlobalRevisionRef.current;
       lastGlobalRevisionRef.current = config.configRevision;
       setGlobalConfig(config);
+
+      // Seed initial baseline APK URL / revision without raising a false update alert on first launch.
+      setSeenVersion((current) => {
+        if (
+          !current.apkUrl &&
+          config.apkDownloadUrl &&
+          current.version === BUILT_IN_APP_VERSION &&
+          config.appVersionLabel === BUILT_IN_APP_VERSION
+        ) {
+          return saveSeenVersionState({
+            version: current.version,
+            apkUrl: config.apkDownloadUrl,
+            configRevision: config.configRevision,
+          });
+        }
+        return current;
+      });
 
       if (config.apkDownloadUrl) {
         setAuthState((prev) => {
@@ -969,6 +995,39 @@ export default function App() {
       }
     });
   }, [firebaseUser, pushToast]);
+
+  const isAppUpdateAvailable = useMemo(
+    () =>
+      hasNewerAppVersion(
+        {
+          appVersionLabel: globalConfig.appVersionLabel,
+          apkDownloadUrl: globalConfig.apkDownloadUrl || authState.apkDownloadUrl,
+          configRevision: globalConfig.configRevision,
+        },
+        seenVersion,
+      ),
+    [
+      globalConfig.appVersionLabel,
+      globalConfig.apkDownloadUrl,
+      globalConfig.configRevision,
+      authState.apkDownloadUrl,
+      seenVersion,
+    ],
+  );
+
+  const handleAcknowledgeAppUpdate = useCallback(() => {
+    const saved = saveSeenVersionState({
+      version: globalConfig.appVersionLabel || BUILT_IN_APP_VERSION,
+      apkUrl: globalConfig.apkDownloadUrl || authState.apkDownloadUrl || '',
+      configRevision: globalConfig.configRevision,
+    });
+    setSeenVersion(saved);
+  }, [
+    globalConfig.appVersionLabel,
+    globalConfig.apkDownloadUrl,
+    globalConfig.configRevision,
+    authState.apkDownloadUrl,
+  ]);
 
   // Live listener for developer changes & instant remote commands targeting the active merchant
   useEffect(() => {
@@ -2242,6 +2301,9 @@ export default function App() {
           <PWAInstallButton
             variant="sidebar"
             apkDownloadUrl={authState.apkDownloadUrl}
+            hasUpdate={isAppUpdateAvailable}
+            latestVersion={globalConfig.appVersionLabel}
+            onAcknowledgeUpdate={handleAcknowledgeAppUpdate}
             onNotify={(type, message) => pushToast(type, message)}
           />
 
@@ -2436,6 +2498,9 @@ export default function App() {
               <PWAInstallButton
                 variant="drawer"
                 apkDownloadUrl={authState.apkDownloadUrl}
+                hasUpdate={isAppUpdateAvailable}
+                latestVersion={globalConfig.appVersionLabel}
+                onAcknowledgeUpdate={handleAcknowledgeAppUpdate}
                 onAction={() => setMobileMenuOpen(false)}
                 onNotify={(type, message) => pushToast(type, message)}
               />
@@ -2529,6 +2594,9 @@ export default function App() {
             <PWAInstallButton
               variant="compact"
               apkDownloadUrl={authState.apkDownloadUrl}
+              hasUpdate={isAppUpdateAvailable}
+              latestVersion={globalConfig.appVersionLabel}
+              onAcknowledgeUpdate={handleAcknowledgeAppUpdate}
               onNotify={(type, message) => pushToast(type, message)}
             />
             <button
@@ -2884,6 +2952,7 @@ export default function App() {
 
       <ReminderModal
         state={reminderState}
+        scopeKey={activeScopeKey}
         contactTransactions={
           reminderState
             ? database.transactions.filter((tx) => tx.contactId === reminderState.summary.contact.id)

@@ -1,14 +1,17 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Capacitor } from '@capacitor/core';
 import {
+  Briefcase,
   Building2,
   CheckCircle2,
   CreditCard,
   Eye,
   EyeOff,
   Fingerprint,
+  Globe,
   KeyRound,
   Lock,
+  MessageSquare,
   PencilLine,
   Phone,
   Save,
@@ -33,6 +36,11 @@ import {
 
 import { toAsciiDigits } from '../lib/firebase';
 import { buildDraftKey, clearDraft, loadDraft, saveDraft } from '../lib/autoSaveDraft';
+import {
+  loadPreferredWhatsAppType,
+  savePreferredWhatsAppType,
+  type MerchantWhatsAppType,
+} from '../lib/format';
 
 export interface MerchantProfileFields {
   businessName: string;
@@ -89,6 +97,13 @@ export function SecurityView({
   );
   const [profileError, setProfileError] = useState<string | null>(null);
   const [profileAutoSaved, setProfileAutoSaved] = useState(false);
+  const [preferredWhatsApp, setPreferredWhatsApp] = useState<MerchantWhatsAppType>(() =>
+    loadPreferredWhatsAppType(scopeKey),
+  );
+
+  useEffect(() => {
+    setPreferredWhatsApp(loadPreferredWhatsAppType(scopeKey));
+  }, [scopeKey]);
 
   useEffect(() => {
     if (!merchantProfile) return;
@@ -567,6 +582,86 @@ export function SecurityView({
               </button>
             </div>
           </form>
+
+          {/* Preferred WhatsApp app type for sending customer notifications */}
+          <div className="pt-4 border-t border-[#ece7da] dark:border-navy-800 space-y-2.5">
+            <div className="space-y-0.5">
+              <p className="flex items-center gap-1.5 text-xs font-bold text-navy-900 dark:text-[#dfe6ee]">
+                <MessageSquare className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                نوع الواتساب المفضل لإرسال الإشعارات للعميل
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-[#8ea0b3]">
+                يُستخدم تلقائياً عند الضغط على «تذكير واتساب» — ويمكنك تغييره أيضاً داخل نافذة الإشعار.
+              </p>
+            </div>
+            <div
+              className="grid grid-cols-1 sm:grid-cols-3 gap-2.5"
+              role="radiogroup"
+              aria-label="نوع الواتساب المفضل لإرسال الإشعارات"
+            >
+              {(
+                [
+                  {
+                    id: 'whatsapp',
+                    label: 'واتساب العادي',
+                    hint: 'تطبيق WhatsApp',
+                    icon: MessageSquare,
+                    activeCls:
+                      'border-emerald-500 bg-emerald-600 text-white shadow-sm',
+                  },
+                  {
+                    id: 'whatsapp_business',
+                    label: 'واتساب الأعمال',
+                    hint: 'WhatsApp Business',
+                    icon: Briefcase,
+                    activeCls:
+                      'border-teal-500 bg-teal-600 text-white shadow-sm',
+                  },
+                  {
+                    id: 'whatsapp_web',
+                    label: 'واتساب ويب',
+                    hint: 'عبر المتصفح',
+                    icon: Globe,
+                    activeCls:
+                      'border-sky-500 bg-sky-600 text-white shadow-sm',
+                  },
+                ] as const
+              ).map((opt) => {
+                const Icon = opt.icon;
+                const active = preferredWhatsApp === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    onClick={() => {
+                      setPreferredWhatsApp(opt.id);
+                      savePreferredWhatsAppType(opt.id, scopeKey);
+                      onNotify('success', `تم تعيين (${opt.label}) كخيار افتراضي لإرسال الإشعارات.`);
+                    }}
+                    className={`flex items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-right transition-colors ${
+                      active
+                        ? opt.activeCls
+                        : 'border-[#e4decf] dark:border-navy-700 bg-[#faf8f2] dark:bg-navy-950 text-navy-900 dark:text-[#dfe6ee] hover:border-emerald-500/45'
+                    }`}
+                  >
+                    <Icon className="w-4 h-4 shrink-0" />
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold truncate">{opt.label}</p>
+                      <p
+                        className={`text-[10px] truncate ${
+                          active ? 'text-white/85' : 'text-slate-500 dark:text-[#8ea0b3]'
+                        }`}
+                      >
+                        {opt.hint}
+                      </p>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         </section>
       )}
 

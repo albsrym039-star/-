@@ -6,8 +6,10 @@ import {
   ExternalLink,
   Laptop,
   MoreVertical,
+  RefreshCw,
   Share,
   Smartphone,
+  Sparkles,
   SquarePlus,
   X,
 } from 'lucide-react';
@@ -31,6 +33,10 @@ export function detectInstallPlatform(): InstallPlatform {
 interface InstallAppModalProps {
   open: boolean;
   apkDownloadUrl?: string;
+  hasUpdate?: boolean;
+  latestVersion?: string;
+  onDownloadApk?: () => void;
+  onReloadUpdate?: () => void;
   onClose: () => void;
   onCopied: () => void;
   onInstalled?: () => void;
@@ -39,6 +45,10 @@ interface InstallAppModalProps {
 export function InstallAppModal({
   open,
   apkDownloadUrl,
+  hasUpdate = false,
+  latestVersion,
+  onDownloadApk,
+  onReloadUpdate,
   onClose,
   onCopied,
   onInstalled,
@@ -249,6 +259,37 @@ export function InstallAppModal({
             })}
           </div>
 
+          {/* Update notification banner when developer published a newer version */}
+          {hasUpdate && (
+            <div className="rounded-xl border border-amber-400/75 dark:border-amber-600/60 bg-amber-50/90 dark:bg-amber-950/40 p-3.5 space-y-2.5">
+              <div className="flex items-start gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-amber-500/20 text-amber-700 dark:text-amber-300 flex items-center justify-center shrink-0">
+                  <Sparkles className="w-4 h-4" />
+                </div>
+                <div className="space-y-0.5 text-xs">
+                  <p className="font-bold text-amber-900 dark:text-amber-200">
+                    {latestVersion
+                      ? `يتوفر إصدار أحدث من التطبيق (v${latestVersion})`
+                      : 'يتوفر تحديث جديد للتطبيق'}
+                  </p>
+                  <p className="text-[11px] text-amber-800/85 dark:text-amber-200/80 leading-relaxed">
+                    ثبّت التحديث الجديد للحصول على آخر الميزات والإصلاحات — بياناتك وحساباتك ستبقى محفوظة بالكامل.
+                  </p>
+                </div>
+              </div>
+              {onReloadUpdate && (
+                <button
+                  type="button"
+                  onClick={onReloadUpdate}
+                  className="btn-press w-full inline-flex items-center justify-center gap-2 py-2 px-3 rounded-lg border border-amber-500/50 bg-white/85 dark:bg-navy-900 hover:bg-amber-100/70 dark:hover:bg-amber-900/35 text-amber-900 dark:text-amber-200 text-xs font-bold"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  تحديث نسخة الويب الآن
+                </button>
+              )}
+            </div>
+          )}
+
           {/* Step-by-step instructions */}
           {platform === 'android' && (
             <div className="space-y-3">
@@ -256,7 +297,9 @@ export function InstallAppModal({
                 <div className="rounded-xl border border-emerald-300/80 dark:border-emerald-700/60 bg-emerald-50 dark:bg-emerald-950/35 p-3.5 space-y-2.5">
                   <div className="space-y-0.5">
                     <p className="text-xs font-bold text-emerald-800 dark:text-emerald-300">
-                      ملف التثبيت المباشر لأندرويد (APK)
+                      {hasUpdate
+                        ? 'تحميل التحديث الجديد لأندرويد (APK)'
+                        : 'ملف التثبيت المباشر لأندرويد (APK)'}
                     </p>
                     <p className="text-[11px] text-emerald-700/85 dark:text-emerald-300/80">
                       اضغط لتحميل ملف التطبيق مباشرة، ثم افتحه للتثبيت على هاتفك.
@@ -267,10 +310,11 @@ export function InstallAppModal({
                     target="_blank"
                     rel="noopener noreferrer"
                     download
+                    onClick={() => onDownloadApk?.()}
                     className="btn-press w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-sm"
                   >
                     <Download className="w-4 h-4" />
-                    تحميل ملف APK مباشرة
+                    {hasUpdate ? 'تحميل التحديث الجديد (APK)' : 'تحميل ملف APK مباشرة'}
                   </a>
                 </div>
               ) : (

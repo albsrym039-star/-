@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Copy, ExternalLink, MessageSquare, Smartphone, X } from 'lucide-react';
+import { Briefcase, Check, Copy, ExternalLink, Globe, MessageSquare, Smartphone, X } from 'lucide-react';
 import type {
   ContactSummary,
   LedgerSettings,
@@ -9,14 +9,17 @@ import type {
 import {
   buildReminderMessage,
   buildSmsHref,
-  buildWhatsAppHref,
+  buildWhatsAppLink,
   estimateSmsSegments,
   formatMoney,
+  loadPreferredWhatsAppType,
   PAYMENT_METHOD_LABELS,
   resolveDebtBreakdown,
   resolveNewDebtOnYouBreakdown,
   resolveOutgoingPaymentBreakdown,
   resolvePaymentBreakdown,
+  savePreferredWhatsAppType,
+  type MerchantWhatsAppType,
   type ReminderChannel,
   type ReminderTemplateType,
 } from '../lib/format';
@@ -35,6 +38,7 @@ export interface ReminderModalState {
 
 interface ReminderModalProps {
   state: ReminderModalState | null;
+  scopeKey?: string;
   contactTransactions: LedgerTransaction[];
   settings: LedgerSettings;
   onClose: () => void;
@@ -43,6 +47,7 @@ interface ReminderModalProps {
 
 export function ReminderModal({
   state,
+  scopeKey,
   contactTransactions,
   settings,
   onClose,
@@ -50,6 +55,9 @@ export function ReminderModal({
 }: ReminderModalProps) {
   const [templateType, setTemplateType] = useState<ReminderTemplateType>('new_debt');
   const [channel, setChannel] = useState<ReminderChannel>('whatsapp');
+  const [whatsappType, setWhatsappType] = useState<MerchantWhatsAppType>(() =>
+    loadPreferredWhatsAppType(scopeKey),
+  );
   const [message, setMessage] = useState('');
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
@@ -120,8 +128,9 @@ export function ReminderModal({
     else if (state.summary.netBalance < 0) setTemplateType('payment_sent');
     else setTemplateType('payment_due');
     setChannel('whatsapp');
+    setWhatsappType(loadPreferredWhatsAppType(scopeKey));
     setCopied(false);
-  }, [state]);
+  }, [state, scopeKey]);
 
   useEffect(() => {
     if (!state) return;
@@ -149,8 +158,14 @@ export function ReminderModal({
     return null;
   }
 
-  const whatsappHref = buildWhatsAppHref(summary.contact.phone, message);
+  const whatsappLink = buildWhatsAppLink(summary.contact.phone, message, whatsappType);
   const smsHref = buildSmsHref(summary.contact.phone, message);
+  const whatsappSendLabel =
+    whatsappType === 'whatsapp_business'
+      ? 'إرسال عبر واتساب الأعمال'
+      : whatsappType === 'whatsapp_web'
+        ? 'إرسال عبر واتساب ويب'
+        : 'إرسال عبر واتساب';
   const smsSegments = channel === 'sms' ? estimateSmsSegments(message) : 0;
   const missingMastercard =
     (templateType === 'new_debt' || templateType === 'payment_due') &&
@@ -436,6 +451,55 @@ export function ReminderModal({
                 SMS
               </button>
             </div>
+
+            {/* Merchant WhatsApp app selector */}
+            {channel === 'whatsapp' && (
+              <div className="space-y-1.5">
+                <p className="text-[11px] font-semibold text-slate-500 dark:text-[#8ea0b3]">
+                  نوع تطبيق الواتساب للإرسال:
+                </p>
+                <div
+                  className="grid grid-cols-3 gap-1.5"
+                  role="radiogroup"
+                  aria-label="اختر نوع تطبيق الواتساب"
+                >
+                  {(
+                    [
+                      { id: 'whatsapp', label: 'واتساب العادي', icon: MessageSquare },
+                      { id: 'whatsapp_business', label: 'واتساب الأعمال', icon: Briefcase },
+                      { id: 'whatsapp_web', label: 'واتساب ويب', icon: Globe },
+                    ] as const
+                  ).map((opt) => {
+                    const Icon = opt.icon;
+                    const active = whatsappType === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        onClick={() => {
+                          setWhatsappType(opt.id);
+                          savePreferredWhatsAppType(opt.id, scopeKey);
+                        }}
+                        className={`flex items-center justify-center gap-1.5 py-2 px-2 rounded-lg border text-[11px] font-bold transition-colors whitespace-nowrap ${
+                          active
+                            ? opt.id === 'whatsapp_business'
+                              ? 'border-teal-500 bg-teal-600 text-white shadow-sm'
+                              : opt.id === 'whatsapp_web'
+                                ? 'border-sky-500 bg-sky-600 text-white shadow-sm'
+                                : 'border-emerald-500 bg-emerald-600 text-white shadow-sm'
+                            : 'border-[#e4decf] dark:border-navy-700 bg-[#f7f5ef] dark:bg-navy-850 text-navy-800 dark:text-[#c7d1dc] hover:border-emerald-500/45'
+                        }`}
+                      >
+                        <Icon className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">{opt.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
 
           <div>
@@ -476,7 +540,7 @@ export function ReminderModal({
               {copied ? 'تم النسخ' : 'نسخ النص'}
             </button>
 
-            {smsHref || whatsappHref ? (
+            {smsHref || whatsappLink ? (
               <>
                 {smsHref && (
                   <a
@@ -491,19 +555,23 @@ export function ReminderModal({
                     إرسال SMS
                   </a>
                 )}
-                {whatsappHref && (
+                {whatsappLink && (
                   <a
-                    href={whatsappHref}
-                    target="_blank"
-                    rel="noopener noreferrer"
+                    href={whatsappLink.href}
+                    target={whatsappLink.externalTab ? '_blank' : undefined}
+                    rel={whatsappLink.externalTab ? 'noopener noreferrer' : undefined}
                     className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-semibold transition-colors whitespace-nowrap ${
                       channel === 'whatsapp'
-                        ? 'text-white bg-emerald-600 hover:bg-emerald-700'
+                        ? whatsappType === 'whatsapp_business'
+                          ? 'text-white bg-teal-600 hover:bg-teal-700'
+                          : whatsappType === 'whatsapp_web'
+                            ? 'text-white bg-sky-600 hover:bg-sky-700'
+                            : 'text-white bg-emerald-600 hover:bg-emerald-700'
                         : 'text-emerald-700 dark:text-emerald-300 border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20'
                     }`}
                   >
                     <ExternalLink className="w-4 h-4" />
-                    إرسال واتساب
+                    {whatsappSendLabel}
                   </a>
                 )}
               </>

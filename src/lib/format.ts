@@ -622,8 +622,40 @@ export function buildReminderMessage(
     .replaceAll('{dueDate}', dueLine);
 }
 
+export type MerchantWhatsAppType = 'whatsapp' | 'whatsapp_business' | 'whatsapp_web';
+
+const WHATSAPP_TYPE_STORAGE_PREFIX = 'smart_debt_merchant_whatsapp_type_v1:';
+
+export function loadPreferredWhatsAppType(scopeKey?: string | null): MerchantWhatsAppType {
+  try {
+    const key = `${WHATSAPP_TYPE_STORAGE_PREFIX}${(scopeKey ?? '').trim() || 'primary'}`;
+    const raw = window.localStorage.getItem(key);
+    if (raw === 'whatsapp_business' || raw === 'whatsapp_web' || raw === 'whatsapp') {
+      return raw;
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+  return 'whatsapp';
+}
+
+export function savePreferredWhatsAppType(
+  type: MerchantWhatsAppType,
+  scopeKey?: string | null,
+): void {
+  try {
+    const key = `${WHATSAPP_TYPE_STORAGE_PREFIX}${(scopeKey ?? '').trim() || 'primary'}`;
+    window.localStorage.setItem(key, type);
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
 export function buildWhatsAppHref(phone: string, message: string): string | null {
-  let cleaned = phone.replace(/[^\d]/g, '');
+  const asciiPhone = phone
+    .replace(/[٠-٩]/g, (ch) => String(ch.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/g, (ch) => String(ch.charCodeAt(0) - 0x06f0));
+  let cleaned = asciiPhone.replace(/[^\d]/g, '');
   if (cleaned.length < 8) return null;
   if (cleaned.startsWith('00')) {
     cleaned = cleaned.slice(2);
@@ -631,6 +663,51 @@ export function buildWhatsAppHref(phone: string, message: string): string | null
     cleaned = `964${cleaned.slice(1)}`;
   }
   return `https://wa.me/${cleaned}?text=${encodeURIComponent(message)}`;
+}
+
+export function buildWhatsAppLink(
+  phone: string,
+  message: string,
+  type: MerchantWhatsAppType = 'whatsapp',
+): { href: string; externalTab: boolean } | null {
+  const asciiPhone = phone
+    .replace(/[٠-٩]/g, (ch) => String(ch.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/g, (ch) => String(ch.charCodeAt(0) - 0x06f0));
+  let cleaned = asciiPhone.replace(/[^\d]/g, '');
+  if (cleaned.length < 8) return null;
+  if (cleaned.startsWith('00')) {
+    cleaned = cleaned.slice(2);
+  } else if (cleaned.length === 11 && cleaned.startsWith('07')) {
+    cleaned = `964${cleaned.slice(1)}`;
+  }
+  const encoded = encodeURIComponent(message);
+  const webFallback = `https://wa.me/${cleaned}?text=${encoded}`;
+
+  if (type === 'whatsapp_web') {
+    return {
+      href: `https://web.whatsapp.com/send?phone=${cleaned}&text=${encoded}`,
+      externalTab: true,
+    };
+  }
+
+  const isAndroid =
+    typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent || '');
+  if (isAndroid) {
+    const pkg = type === 'whatsapp_business' ? 'com.whatsapp.w4b' : 'com.whatsapp';
+    return {
+      href: `intent://send?phone=${cleaned}&text=${encoded}#Intent;scheme=whatsapp;package=${pkg};S.browser_fallback_url=${encodeURIComponent(webFallback)};end;`,
+      externalTab: false,
+    };
+  }
+
+  if (type === 'whatsapp_business') {
+    return {
+      href: `https://api.whatsapp.com/send?phone=${cleaned}&text=${encoded}`,
+      externalTab: true,
+    };
+  }
+
+  return { href: webFallback, externalTab: true };
 }
 
 export function buildSmsHref(phone: string, message: string): string | null {
