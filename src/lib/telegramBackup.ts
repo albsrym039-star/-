@@ -1,4 +1,5 @@
 import type { LedgerDatabase } from '../types';
+import { computeLedgerChecksum } from './embeddedVault';
 import { formatDateTimeArabic, todayISO } from './format';
 import {
   buildFullJsonBackupBlob,
@@ -10,9 +11,11 @@ import { normalizeStorageScope } from './storage';
 
 const TELEGRAM_API_ORIGIN = 'https://api.telegram.org';
 const STORAGE_KEY_PREFIX = 'smart_debt_telegram_backup_v1__';
-const REQUEST_TIMEOUT_MS = 20000;
+const CONFIG_EVENT_NAME = 'smart-debt-telegram-config-changed';
+const REQUEST_TIMEOUT_MS = 22000;
 const TOKEN_REGEX = /^\d{6,15}:[A-Za-z0-9_-]{25,80}$/;
 const CHAT_ID_REGEX = /^-?\d{5,20}$|^@[A-Za-z][A-Za-z0-9_]{4,31}$/;
+const CHECKSUM_TAG_REGEX = /\[CHK:([A-F0-9]{8})\]/i;
 
 export type TelegramBackupInterval = 30 | 60 | 360 | 1440;
 
@@ -20,6 +23,11 @@ export interface TelegramBackupConfig {
   botToken: string;
   chatId: string;
   botUsername?: string;
+  /** Real-time debounced cloud sync (uploads & pins on Telegram after every change) */
+  cloudSyncEnabled: boolean;
+  /** Automatically check Telegram pinned cloud snapshot on app startup */
+  autoRestoreOnStart: boolean;
+  /** Periodic fallback auto-backup */
   autoBackupEnabled: boolean;
   autoBackupIntervalMinutes: TelegramBackupInterval;
   lastBackupAt?: string | null;
@@ -28,6 +36,9 @@ export interface TelegramBackupConfig {
   lastBackupFormat?: 'json' | 'pdf' | null;
   lastBackupStatus?: 'success' | 'error' | null;
   lastBackupError?: string | null;
+  lastSyncedChecksum?: string | null;
+  lastPinnedMessageId?: number | null;
+  syncCount?: number;
 }
 
 export interface TelegramDiscoveredChat {
@@ -41,16 +52,45 @@ export interface TelegramUploadResult {
   fileName: string;
   sentAt: string;
   messageId: number | null;
+  checksum: string;
+  pinned: boolean;
 }
 
 export interface TelegramRestoreResult {
   database: LedgerDatabase;
   fileName: string;
   sentAt: string | null;
+  checksum: string;
+  source: 'pinned' | 'updates' | 'saved_id';
 }
 
 function getStorageKey(scopeKey?: string | null): string {
   return `${STORAGE_KEY_PREFIX}${normalizeStorageScope(scopeKey)}`;
+}
+
+function emitConfigChanged(scopeKey?: string | null): void {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(
+    new CustomEvent(CONFIG_EVENT_NAME, {
+      detail: { scope: normalizeStorageScope(scopeKey) },
+    }),
+  );
+}
+
+export function subscribeToTelegramConfigChanges(
+  onChange: () => void,
+  scopeKey?: string | null,
+): () => void {
+  if (typeof window === 'undefined') return () => undefined;
+  const targetScope = normalizeStorageScope(scopeKey);
+  const handler = (event: Event) => {
+    const custom = event as CustomEvent<{ scope?: string }>;
+    if (!custom.detail?.scope || custom.detail.scope === targetScope) {
+      onChange();
+    }
+  };
+  window.addEventListener(CONFIG_EVENT_NAME, handler);
+  return () => window.removeEventListener(CONFIG_EVENT_NAME, handler);
 }
 
 function sanitizeErrorMessage(raw: string, token?: string): string {
@@ -64,6 +104,40 @@ export function isValidTelegramBotToken(token: string): boolean {
 
 export function isValidTelegramChatId(chatId: string): boolean {
   return CHAT_ID_REGEX.test(chatId.trim());
+}
+
+export function suggestTelegramBotIdentity(
+  businessName: string,
+  scopeKey?: string | null,
+): { displayName: string; username: string } {
+  const cleanName = (businessName || 'دفتر الديون الذكي').trim().slice(0, 40);
+  const displayName = cleanName.includes('دفتر')
+    ? `${cleanName} - سحابة`
+    : `دفتر ديون ${cleanName}`;
+  const scopeHash = normalizeStorageScope(scopeKey)
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '')
+    .slice(-5);
+  const suffix = scopeHash.length >= 3 ? scopeHash : String(Math.floor(1000 + Math.random() * 8999));
+  const username = `debtledger_${suffix}_bot`;
+  return { displayName, username };
+}
+
+export function encodeTelegramPairingCode(config: Pick<TelegramBackupConfig, 'botToken' | 'chatId'>): string {
+  return `TGPAIR:${config.botToken.trim()}|${config.chatId.trim()}`;
+}
+
+export function parseTelegramPairingCode(
+  raw: string,
+): { botToken: string; chatId: string } | null {
+  const cleaned = raw.trim();
+  const payload = cleaned.startsWith('TGPAIR:') ? cleaned.slice(7) : cleaned;
+  const sep = payload.indexOf('|');
+  if (sep === -1) return null;
+  const botToken = payload.slice(0, sep).trim();
+  const chatId = payload.slice(sep + 1).trim();
+  if (!isValidTelegramBotToken(botToken) || !isValidTelegramChatId(chatId)) return null;
+  return { botToken, chatId };
 }
 
 export function loadTelegramBackupConfig(scopeKey?: string | null): TelegramBackupConfig | null {
@@ -83,6 +157,10 @@ export function loadTelegramBackupConfig(scopeKey?: string | null): TelegramBack
       botToken: parsed.botToken.trim(),
       chatId: parsed.chatId.trim(),
       botUsername: typeof parsed.botUsername === 'string' ? parsed.botUsername.trim() : undefined,
+      cloudSyncEnabled:
+        typeof parsed.cloudSyncEnabled === 'boolean' ? parsed.cloudSyncEnabled : false,
+      autoRestoreOnStart:
+        typeof parsed.autoRestoreOnStart === 'boolean' ? parsed.autoRestoreOnStart : false,
       autoBackupEnabled: Boolean(parsed.autoBackupEnabled),
       autoBackupIntervalMinutes: interval,
       lastBackupAt: typeof parsed.lastBackupAt === 'string' ? parsed.lastBackupAt : null,
@@ -100,6 +178,11 @@ export function loadTelegramBackupConfig(scopeKey?: string | null): TelegramBack
           : null,
       lastBackupError:
         typeof parsed.lastBackupError === 'string' ? parsed.lastBackupError : null,
+      lastSyncedChecksum:
+        typeof parsed.lastSyncedChecksum === 'string' ? parsed.lastSyncedChecksum : null,
+      lastPinnedMessageId:
+        typeof parsed.lastPinnedMessageId === 'number' ? parsed.lastPinnedMessageId : null,
+      syncCount: typeof parsed.syncCount === 'number' && parsed.syncCount >= 0 ? parsed.syncCount : 0,
     };
   } catch {
     return null;
@@ -113,6 +196,7 @@ export function saveTelegramBackupConfig(
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.setItem(getStorageKey(scopeKey), JSON.stringify(config));
+    emitConfigChanged(scopeKey);
   } catch {
     // ignore storage quota errors
   }
@@ -122,6 +206,7 @@ export function clearTelegramBackupConfig(scopeKey?: string | null): void {
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.removeItem(getStorageKey(scopeKey));
+    emitConfigChanged(scopeKey);
   } catch {
     // ignore
   }
@@ -183,7 +268,16 @@ async function fetchTelegramApi<T>(
       if (err.name === 'AbortError') {
         throw new Error('انتهت مهلة الاتصال بتليجرام. تحقق من اتصال الإنترنت وأعد المحاولة.');
       }
-      if (err.message.startsWith('صيغة') || err.message.startsWith('رمز') || err.message.startsWith('لم يتم') || err.message.startsWith('تم ') || err.message.startsWith('البوت') || err.message.startsWith('حجم') || err.message.startsWith('خطأ') || err.message.startsWith('تعذر')) {
+      if (
+        err.message.startsWith('صيغة') ||
+        err.message.startsWith('رمز') ||
+        err.message.startsWith('لم يتم') ||
+        err.message.startsWith('تم ') ||
+        err.message.startsWith('البوت') ||
+        err.message.startsWith('حجم') ||
+        err.message.startsWith('خطأ') ||
+        err.message.startsWith('تعذر')
+      ) {
         throw err;
       }
       throw new Error('تعذر الاتصال بتليجرام حالياً. تأكد من الإنترنت أو صلاحيات الشبكة.');
@@ -207,39 +301,30 @@ export async function verifyTelegramBot(
   };
 }
 
+interface TelegramDocument {
+  file_id: string;
+  file_name?: string;
+  mime_type?: string;
+}
+
+interface TelegramMessage {
+  message_id?: number;
+  date?: number;
+  caption?: string;
+  chat?: {
+    id: number;
+    type?: string;
+    title?: string;
+    username?: string;
+    first_name?: string;
+    last_name?: string;
+  };
+  document?: TelegramDocument;
+}
+
 interface TelegramUpdateItem {
-  message?: {
-    date?: number;
-    chat?: {
-      id: number;
-      type?: string;
-      title?: string;
-      username?: string;
-      first_name?: string;
-      last_name?: string;
-    };
-    document?: {
-      file_id: string;
-      file_name?: string;
-      mime_type?: string;
-    };
-  };
-  channel_post?: {
-    date?: number;
-    chat?: {
-      id: number;
-      type?: string;
-      title?: string;
-      username?: string;
-      first_name?: string;
-      last_name?: string;
-    };
-    document?: {
-      file_id: string;
-      file_name?: string;
-      mime_type?: string;
-    };
-  };
+  message?: TelegramMessage;
+  channel_post?: TelegramMessage;
   my_chat_member?: {
     chat?: {
       id: number;
@@ -290,10 +375,10 @@ export async function sendTelegramTestMessage(
     throw new Error('صيغة معرّف المحادثة (Chat ID) غير صحيحة.');
   }
   const text = [
-    '✅ تم ربط النسخ الاحتياطي بنجاح',
+    '✅ تم تفعيل المزامنة السحابية على تليجرام بنجاح',
     `النشاط: ${businessName || 'دفتر الديون الذكي'}`,
     `الوقت: ${formatDateTimeArabic(new Date().toISOString())}`,
-    'ستصلك النسخ الاحتياطية لبياناتك مباشرة هنا.',
+    'سيتم تثبيت أحدث نسخة احتياطية هنا تلقائياً لتتمكن من استعادتها على أي جهاز وفي أي وقت.',
   ].join('\n');
 
   await fetchTelegramApi(botToken, 'sendMessage', {
@@ -307,10 +392,11 @@ export async function sendTelegramTestMessage(
 }
 
 function buildBackupFilename(database: LedgerDatabase, format: 'json' | 'pdf'): string {
-  const slug = (database.settings.businessName || 'ledger')
-    .replace(/[^\u0600-\u06FFa-zA-Z0-9_-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 32) || 'ledger';
+  const slug =
+    (database.settings.businessName || 'ledger')
+      .replace(/[^\u0600-\u06FFa-zA-Z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 32) || 'ledger';
   const datePart = todayISO();
   return `debt-ledger-backup-${slug}-${datePart}.${format}`;
 }
@@ -320,6 +406,7 @@ export async function uploadBackupToTelegram(
   database: LedgerDatabase,
   format: 'json' | 'pdf' = 'json',
   reason?: string,
+  options?: { pinAsLatest?: boolean; silent?: boolean },
 ): Promise<TelegramUploadResult> {
   const cleanChatId = config.chatId.trim();
   if (!isValidTelegramChatId(cleanChatId)) {
@@ -332,13 +419,15 @@ export async function uploadBackupToTelegram(
       ? await generateLedgerBackupPdf(database)
       : buildFullJsonBackupBlob(database, fileName).blob;
 
+  const checksum = computeLedgerChecksum(database);
   const sentAt = new Date().toISOString();
   const caption = [
-    `💾 نسخة احتياطية ${format === 'pdf' ? '(PDF)' : 'كاملة (JSON)'}`,
+    `☁️ مزامنة سحابية ${format === 'pdf' ? '(PDF)' : 'كاملة (JSON)'}`,
     `النشاط: ${database.settings.businessName || 'دفتر الديون الذكي'}`,
     `الحسابات: ${database.contacts.length} | العمليات: ${database.transactions.length}`,
     `التاريخ: ${formatDateTimeArabic(sentAt)}`,
-    reason ? `ملاحظة: ${reason}` : '',
+    reason ? `النوع: ${reason}` : '',
+    `[CHK:${checksum}]`,
   ]
     .filter(Boolean)
     .join('\n')
@@ -348,6 +437,9 @@ export async function uploadBackupToTelegram(
   formData.append('chat_id', cleanChatId);
   formData.append('caption', caption);
   formData.append('document', blob, fileName);
+  if (options?.silent) {
+    formData.append('disable_notification', 'true');
+  }
 
   const result = await fetchTelegramApi<{
     message_id?: number;
@@ -357,11 +449,35 @@ export async function uploadBackupToTelegram(
     body: formData,
   });
 
+  const messageId = result.message_id ?? null;
+  let pinned = false;
+
+  // Pin the newest JSON cloud snapshot so any device can restore it permanently
+  // even after Telegram's 24h getUpdates window expires.
+  if (options?.pinAsLatest !== false && format === 'json' && messageId !== null) {
+    try {
+      await fetchTelegramApi(config.botToken, 'pinChatMessage', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: cleanChatId,
+          message_id: messageId,
+          disable_notification: true,
+        }),
+      });
+      pinned = true;
+    } catch {
+      // Non-fatal: private bots always allow pinning; restricted channels might not.
+    }
+  }
+
   return {
     fileId: result.document?.file_id ?? null,
     fileName: result.document?.file_name ?? fileName,
     sentAt,
-    messageId: result.message_id ?? null,
+    messageId,
+    checksum,
+    pinned,
   };
 }
 
@@ -397,22 +513,57 @@ async function downloadTelegramDocumentByFileId(
   }
 }
 
+export async function fetchPinnedCloudMeta(
+  config: Pick<TelegramBackupConfig, 'botToken' | 'chatId'>,
+): Promise<{
+  fileId: string;
+  fileName: string;
+  sentAt: string | null;
+  checksum: string | null;
+  messageId: number | null;
+} | null> {
+  try {
+    const chat = await fetchTelegramApi<{
+      pinned_message?: TelegramMessage;
+    }>(config.botToken, `getChat?chat_id=${encodeURIComponent(config.chatId.trim())}`);
+    const pinned = chat?.pinned_message;
+    if (!pinned?.document?.file_id) return null;
+    const match = pinned.caption ? CHECKSUM_TAG_REGEX.exec(pinned.caption) : null;
+    const sentAt = typeof pinned.date === 'number' ? new Date(pinned.date * 1000).toISOString() : null;
+    return {
+      fileId: pinned.document.file_id,
+      fileName: pinned.document.file_name || 'cloud-backup.json',
+      sentAt,
+      checksum: match ? match[1].toUpperCase() : null,
+      messageId: pinned.message_id ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchLatestBackupFromTelegram(
   config: TelegramBackupConfig,
 ): Promise<TelegramRestoreResult> {
-  const candidates: Array<{ fileId: string; fileName: string; sentAt: string | null }> = [];
+  const candidates: Array<{
+    fileId: string;
+    fileName: string;
+    sentAt: string | null;
+    source: 'pinned' | 'updates' | 'saved_id';
+  }> = [];
 
-  if (config.lastBackupFileId) {
+  // 1) Permanent live cloud pointer: pinned message in the account's Telegram chat
+  const pinnedMeta = await fetchPinnedCloudMeta(config);
+  if (pinnedMeta) {
     candidates.push({
-      fileId: config.lastBackupFileId,
-      fileName:
-        config.lastBackupFileName ||
-        `telegram-backup.${config.lastBackupFormat === 'pdf' ? 'pdf' : 'json'}`,
-      sentAt: config.lastBackupAt ?? null,
+      fileId: pinnedMeta.fileId,
+      fileName: pinnedMeta.fileName,
+      sentAt: pinnedMeta.sentAt,
+      source: 'pinned',
     });
   }
 
-  // Also check recent updates for any newer backup document sent in the same chat
+  // 2) Recent updates fallback (finds newest document sent within last 24h)
   try {
     const updates = await fetchTelegramApi<TelegramUpdateItem[]>(
       config.botToken,
@@ -424,7 +575,9 @@ export async function fetchLatestBackupFromTelegram(
       if (!msg?.document?.file_id) continue;
       const matchesChat =
         String(msg.chat?.id ?? '') === config.chatId.trim() ||
-        (msg.chat?.username ? `@${msg.chat.username}`.toLowerCase() === config.chatId.trim().toLowerCase() : false);
+        (msg.chat?.username
+          ? `@${msg.chat.username}`.toLowerCase() === config.chatId.trim().toLowerCase()
+          : false);
       if (!matchesChat) continue;
       const name = msg.document.file_name ?? '';
       const lower = name.toLowerCase();
@@ -440,32 +593,55 @@ export async function fetchLatestBackupFromTelegram(
     docs.sort((a, b) => b.ts - a.ts);
     for (const d of docs) {
       if (!candidates.some((c) => c.fileId === d.fileId)) {
-        candidates.unshift({ fileId: d.fileId, fileName: d.fileName, sentAt: d.sentAt });
+        candidates.push({
+          fileId: d.fileId,
+          fileName: d.fileName,
+          sentAt: d.sentAt,
+          source: 'updates',
+        });
       }
     }
   } catch {
-    // Fall through to saved lastBackupFileId if getUpdates fails or has no updates
+    // Non-fatal fallback
+  }
+
+  // 3) Last uploaded file ID saved locally
+  if (config.lastBackupFileId && !candidates.some((c) => c.fileId === config.lastBackupFileId)) {
+    candidates.push({
+      fileId: config.lastBackupFileId,
+      fileName:
+        config.lastBackupFileName ||
+        `telegram-backup.${config.lastBackupFormat === 'pdf' ? 'pdf' : 'json'}`,
+      sentAt: config.lastBackupAt ?? null,
+      source: 'saved_id',
+    });
   }
 
   if (candidates.length === 0) {
     throw new Error(
-      'لم يتم العثور على أي نسخة احتياطية مرسلة عبر هذا البوت بعد. أرسل نسخة احتياطية أولاً ثم جرّب الاستعادة.',
+      'لم يتم العثور على أي نسخة سحابية محفوظة عبر هذا البوت بعد. اضغط «مزامنة سحابية الآن» أولاً.',
     );
   }
 
-  for (const candidate of candidates.slice(0, 5)) {
-    const file = await downloadTelegramDocumentByFileId(
-      config.botToken,
-      candidate.fileId,
-      candidate.fileName,
-    );
-    const parsed = await parseBackupFile(file);
-    if (parsed) {
-      return {
-        database: parsed,
-        fileName: candidate.fileName,
-        sentAt: candidate.sentAt,
-      };
+  for (const candidate of candidates.slice(0, 6)) {
+    try {
+      const file = await downloadTelegramDocumentByFileId(
+        config.botToken,
+        candidate.fileId,
+        candidate.fileName,
+      );
+      const parsed = await parseBackupFile(file);
+      if (parsed) {
+        return {
+          database: parsed,
+          fileName: candidate.fileName,
+          sentAt: candidate.sentAt,
+          checksum: computeLedgerChecksum(parsed),
+          source: candidate.source,
+        };
+      }
+    } catch {
+      // try next candidate
     }
   }
 
@@ -474,7 +650,6 @@ export async function fetchLatestBackupFromTelegram(
 
 /**
  * One-tap quick share to Telegram (Saved Messages / any chat) without creating a bot.
- * Uses Web Share API with files on mobile/APK; gracefully downloads the file as fallback.
  */
 export async function shareBackupToTelegramQuick(
   database: LedgerDatabase,
@@ -503,7 +678,6 @@ export async function shareBackupToTelegramQuick(
       if (err instanceof Error && err.name === 'AbortError') {
         return 'cancelled';
       }
-      // fallback to download below
     }
   }
 

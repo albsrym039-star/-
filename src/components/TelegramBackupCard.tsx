@@ -1,14 +1,20 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Bot,
+  Check,
   CheckCircle2,
+  Cloud,
+  CloudDownload,
   CloudUpload,
-  Download,
+  Copy,
+  ExternalLink,
   Eye,
   EyeOff,
   FileText,
   KeyRound,
   Loader2,
   Lock,
+  RefreshCw,
   Search,
   Send,
   Share2,
@@ -20,13 +26,17 @@ import { formatDateTimeArabic } from '../lib/format';
 import {
   clearTelegramBackupConfig,
   discoverTelegramChats,
+  encodeTelegramPairingCode,
   fetchLatestBackupFromTelegram,
   isValidTelegramBotToken,
   isValidTelegramChatId,
   loadTelegramBackupConfig,
+  parseTelegramPairingCode,
   saveTelegramBackupConfig,
   sendTelegramTestMessage,
   shareBackupToTelegramQuick,
+  subscribeToTelegramConfigChanges,
+  suggestTelegramBotIdentity,
   uploadBackupToTelegram,
   verifyTelegramBot,
   type TelegramBackupConfig,
@@ -59,6 +69,12 @@ const CHAT_TYPE_LABELS: Record<TelegramDiscoveredChat['type'], string> = {
   other: 'محادثة',
 };
 
+const SOURCE_LABELS: Record<TelegramRestoreResult['source'], string> = {
+  pinned: 'النسخة المثبتة (سحابة تليجرام)',
+  updates: 'أحدث رسالة مرسلة',
+  saved_id: 'آخر ملف محفوظ',
+};
+
 export function TelegramBackupCard({
   database,
   scopeKey,
@@ -76,32 +92,182 @@ export function TelegramBackupCard({
   const [showSetupForm, setShowSetupForm] = useState(
     () => !loadTelegramBackupConfig(scopeKey),
   );
+  const [showCreateGuide, setShowCreateGuide] = useState(false);
+  const [pendingBotUsername, setPendingBotUsername] = useState<string | null>(null);
+  const [pollingChat, setPollingChat] = useState(false);
+  const pollCancelRef = useRef(false);
+
+  const [pairingInputOpen, setPairingInputOpen] = useState(false);
+  const [pairingInput, setPairingInput] = useState('');
+  const [copiedField, setCopiedField] = useState<string | null>(null);
+
   const [discoveredChats, setDiscoveredChats] = useState<TelegramDiscoveredChat[]>([]);
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
 
   const [busyAction, setBusyAction] = useState<
-    null | 'discover' | 'connect' | 'send_json' | 'send_pdf' | 'restore' | 'quick_json' | 'quick_pdf'
+    | null
+    | 'discover'
+    | 'connect'
+    | 'send_json'
+    | 'send_pdf'
+    | 'restore'
+    | 'quick_json'
+    | 'quick_pdf'
   >(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [pendingRestore, setPendingRestore] = useState<TelegramRestoreResult | null>(null);
 
+  const suggestedBot = useMemo(
+    () => suggestTelegramBotIdentity(database.settings.businessName, scopeKey),
+    [database.settings.businessName, scopeKey],
+  );
+
   useEffect(() => {
+    const syncLocal = () => {
+      const loaded = loadTelegramBackupConfig(scopeKey);
+      setSavedConfig(loaded);
+      if (loaded) {
+        setBotToken(loaded.botToken);
+        setChatId(loaded.chatId);
+      }
+    };
     const loaded = loadTelegramBackupConfig(scopeKey);
     setSavedConfig(loaded);
     setBotToken(loaded?.botToken ?? '');
     setChatId(loaded?.chatId ?? '');
     setShowSetupForm(!loaded);
+    setShowCreateGuide(false);
+    setPendingBotUsername(null);
     setDiscoveredChats([]);
     setConfirmDisconnect(false);
     setErrorMsg(null);
     setPendingRestore(null);
+    pollCancelRef.current = true;
+    setPollingChat(false);
+
+    return subscribeToTelegramConfigChanges(syncLocal, scopeKey);
   }, [scopeKey]);
+
+  useEffect(() => {
+    return () => {
+      pollCancelRef.current = true;
+    };
+  }, []);
 
   const runWithOptionalGuard = (description: string, action: () => void) => {
     if (withGuardIfProtected) {
       withGuardIfProtected(description, action);
     } else {
       action();
+    }
+  };
+
+  const copyText = async (key: string, value: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedField(key);
+      onNotify('success', `تم نسخ ${label}.`);
+      window.setTimeout(() => {
+        setCopiedField((cur) => (cur === key ? null : cur));
+      }, 1800);
+    } catch {
+      onNotify('error', `تعذر نسخ ${label}. يمكنك نسخه يدوياً.`);
+    }
+  };
+
+  const handleOpenCreateBot = () => {
+    setShowSetupForm(true);
+    setShowCreateGuide(true);
+    setErrorMsg(null);
+    const link = document.createElement('a');
+    link.href = 'https://t.me/BotFather?start=newbot';
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    onNotify(
+      'info',
+      'تم فتح @BotFather في تليجرام — أرسل /newbot وأنشئ البوت ثم الصق رمز البوت (Token) هنا.',
+    );
+  };
+
+  const finishCloudConnect = async (
+    cleanToken: string,
+    cleanChatId: string,
+    botUsername?: string,
+  ) => {
+    await sendTelegramTestMessage(cleanToken, cleanChatId, database.settings.businessName);
+    const firstUpload = await uploadBackupToTelegram(
+      { botToken: cleanToken, chatId: cleanChatId },
+      database,
+      'json',
+      'المزامنة السحابية الأولى',
+      { pinAsLatest: true, silent: true },
+    );
+
+    const next: TelegramBackupConfig = {
+      botToken: cleanToken,
+      chatId: cleanChatId,
+      botUsername: botUsername || undefined,
+      cloudSyncEnabled: true,
+      autoRestoreOnStart: true,
+      autoBackupEnabled: true,
+      autoBackupIntervalMinutes: savedConfig?.autoBackupIntervalMinutes ?? 60,
+      lastBackupAt: firstUpload.sentAt,
+      lastBackupFileId: firstUpload.fileId,
+      lastBackupFileName: firstUpload.fileName,
+      lastBackupFormat: 'json',
+      lastBackupStatus: 'success',
+      lastBackupError: null,
+      lastSyncedChecksum: firstUpload.checksum,
+      lastPinnedMessageId: firstUpload.pinned ? firstUpload.messageId : null,
+      syncCount: (savedConfig?.syncCount ?? 0) + 1,
+    };
+    saveTelegramBackupConfig(next, scopeKey);
+    setSavedConfig(next);
+    setShowSetupForm(false);
+    setShowCreateGuide(false);
+    setPendingBotUsername(null);
+    setDiscoveredChats([]);
+    setPollingChat(false);
+    pollCancelRef.current = true;
+    onNotify(
+      'success',
+      botUsername
+        ? `تم إنشاء الربط وتفعيل المزامنة السحابية التلقائية عبر @${botUsername}.`
+        : 'تم تفعيل المزامنة السحابية على التليجرام ورفع أول نسخة بنجاح.',
+    );
+  };
+
+  const startAutoPollForStart = async (cleanToken: string, username: string) => {
+    pollCancelRef.current = false;
+    setPollingChat(true);
+    setPendingBotUsername(username);
+    const deadline = Date.now() + 45000;
+    try {
+      while (!pollCancelRef.current && Date.now() < deadline) {
+        await new Promise((r) => window.setTimeout(r, 2500));
+        if (pollCancelRef.current) return;
+        try {
+          const chats = await discoverTelegramChats(cleanToken);
+          if (chats.length > 0 && !pollCancelRef.current) {
+            setChatId(chats[0].id);
+            setDiscoveredChats(chats);
+            await finishCloudConnect(cleanToken, chats[0].id, username);
+            return;
+          }
+        } catch {
+          // continue polling until deadline
+        }
+      }
+      if (!pollCancelRef.current) {
+        setErrorMsg(
+          'لم يصل الضغط على «ابدأ / Start» بعد. اضغط على رابط البوت أعلاه ثم اضغط «تحقق وتفعيل المزامنة» مرة أخرى.',
+        );
+      }
+    } finally {
+      setPollingChat(false);
     }
   };
 
@@ -116,7 +282,7 @@ export function TelegramBackupCard({
       } else if (outcome === 'downloaded') {
         onNotify(
           'info',
-          'تم تنزيل ملف النسخة الاحتياطية على جهازك — يمكنك إرساله مباشرة إلى «الرسائل المحفوظة» في تليجرام.',
+          'تم تنزيل ملف النسخة الاحتياطية — يمكنك إرساله مباشرة إلى «الرسائل المحفوظة» في تليجرام.',
         );
       }
     } catch {
@@ -136,15 +302,17 @@ export function TelegramBackupCard({
     setErrorMsg(null);
     setBusyAction('discover');
     try {
+      const botInfo = await verifyTelegramBot(cleanToken);
+      if (botInfo.username) setPendingBotUsername(botInfo.username);
       const chats = await discoverTelegramChats(cleanToken);
       setDiscoveredChats(chats);
       if (chats.length === 0) {
         setErrorMsg(
-          'لم تظهر أي محادثة بعد. افتح البوت في تليجرام واضغط «ابدأ / Start» أو أرسل له رسالة ثم اضغط اكتشاف مرة أخرى.',
+          'لم تظهر أي محادثة بعد. افتح البوت الجديد واضغط «ابدأ / Start» ثم أعد المحاولة.',
         );
       } else {
         setChatId(chats[0].id);
-        onNotify('success', `تم العثور على ${chats.length} محادثة تليجرام جاهزة للربط.`);
+        onNotify('success', `تم العثور على ${chats.length} محادثة جاهزة للربط.`);
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'تعذر اكتشاف معرّف المحادثة.');
@@ -161,39 +329,41 @@ export function TelegramBackupCard({
       setErrorMsg('رمز البوت (Bot Token) غير صحيح. تأكد من نسخه كاملاً من @BotFather.');
       return;
     }
-    if (!isValidTelegramChatId(cleanChatId)) {
-      setErrorMsg('معرّف المحادثة (Chat ID) غير صحيح. استخدم رقم المعرّف أو زر الاكتشاف التلقائي.');
-      return;
-    }
 
     setErrorMsg(null);
     setBusyAction('connect');
     try {
       const botInfo = await verifyTelegramBot(cleanToken);
-      await sendTelegramTestMessage(cleanToken, cleanChatId, database.settings.businessName);
-      const next: TelegramBackupConfig = {
-        botToken: cleanToken,
-        chatId: cleanChatId,
-        botUsername: botInfo.username || undefined,
-        autoBackupEnabled: savedConfig?.autoBackupEnabled ?? false,
-        autoBackupIntervalMinutes: savedConfig?.autoBackupIntervalMinutes ?? 60,
-        lastBackupAt: savedConfig?.lastBackupAt ?? null,
-        lastBackupFileId: savedConfig?.lastBackupFileId ?? null,
-        lastBackupFileName: savedConfig?.lastBackupFileName ?? null,
-        lastBackupFormat: savedConfig?.lastBackupFormat ?? null,
-        lastBackupStatus: 'success',
-        lastBackupError: null,
-      };
-      saveTelegramBackupConfig(next, scopeKey);
-      setSavedConfig(next);
-      setShowSetupForm(false);
-      setDiscoveredChats([]);
-      onNotify(
-        'success',
-        botInfo.username
-          ? `تم ربط النسخ الاحتياطي بنجاح عبر البوت @${botInfo.username}.`
-          : 'تم ربط النسخ الاحتياطي على حساب التليجرام بنجاح.',
-      );
+      let targetChatId = cleanChatId;
+
+      if (!targetChatId) {
+        const chats = await discoverTelegramChats(cleanToken);
+        setDiscoveredChats(chats);
+        if (chats.length > 0) {
+          targetChatId = chats[0].id;
+          setChatId(targetChatId);
+        } else {
+          setPendingBotUsername(botInfo.username || null);
+          setBusyAction(null);
+          if (botInfo.username) {
+            onNotify(
+              'info',
+              `تم التحقق من البوت @${botInfo.username}. افتحه في تليجرام واضغط «ابدأ / Start» وسيتصل تلقائياً!`,
+            );
+            void startAutoPollForStart(cleanToken, botInfo.username);
+          } else {
+            setErrorMsg('افتح البوت في تليجرام واضغط «ابدأ / Start» أو أدخل Chat ID يدوياً.');
+          }
+          return;
+        }
+      }
+
+      if (!isValidTelegramChatId(targetChatId)) {
+        setErrorMsg('معرّف المحادثة (Chat ID) غير صحيح. استخدم زر الاكتشاف التلقائي.');
+        return;
+      }
+
+      await finishCloudConnect(cleanToken, targetChatId, botInfo.username);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'تعذر ربط حساب التليجرام حالياً.');
     } finally {
@@ -201,12 +371,39 @@ export function TelegramBackupCard({
     }
   };
 
+  const handleApplyPairingCode = () => {
+    const parsed = parseTelegramPairingCode(pairingInput);
+    if (!parsed) {
+      setErrorMsg('كود الربط غير صالح. تأكد من نسخه كاملاً من الجهاز الآخر.');
+      return;
+    }
+    setBotToken(parsed.botToken);
+    setChatId(parsed.chatId);
+    setPairingInput('');
+    setPairingInputOpen(false);
+    setErrorMsg(null);
+    onNotify('success', 'تمت تعبئة بيانات الربط — اضغط «تحقق وتفعيل المزامنة» للاستعادة والمزامنة.');
+  };
+
+  const handleCopyPairingCode = () => {
+    if (!savedConfig) return;
+    runWithOptionalGuard('نسخ كود ربط سحابة تليجرام لجهاز آخر', () => {
+      void copyText('pairing', encodeTelegramPairingCode(savedConfig), 'كود الربط للجهاز الآخر');
+    });
+  };
+
   const handleSendBackup = async (format: 'json' | 'pdf') => {
     if (busyAction || !savedConfig) return;
     setErrorMsg(null);
     setBusyAction(format === 'json' ? 'send_json' : 'send_pdf');
     try {
-      const res = await uploadBackupToTelegram(savedConfig, database, format, 'إرسال يدوي');
+      const res = await uploadBackupToTelegram(
+        savedConfig,
+        database,
+        format,
+        format === 'json' ? 'مزامنة سحابية يدوية' : 'تصدير PDF',
+        { pinAsLatest: format === 'json' },
+      );
       const next: TelegramBackupConfig = {
         ...savedConfig,
         lastBackupAt: res.sentAt,
@@ -215,15 +412,22 @@ export function TelegramBackupCard({
         lastBackupFormat: format,
         lastBackupStatus: 'success',
         lastBackupError: null,
+        lastSyncedChecksum: format === 'json' ? res.checksum : savedConfig.lastSyncedChecksum ?? null,
+        lastPinnedMessageId: res.pinned ? res.messageId : savedConfig.lastPinnedMessageId ?? null,
+        syncCount: (savedConfig.syncCount ?? 0) + (format === 'json' ? 1 : 0),
       };
       saveTelegramBackupConfig(next, scopeKey);
       setSavedConfig(next);
       onNotify(
         'success',
-        `تم إرسال النسخة الاحتياطية (${format.toUpperCase()}) إلى تليجرام بنجاح.`,
+        format === 'json'
+          ? res.pinned
+            ? 'تمت المزامنة السحابية وتثبيت أحدث نسخة داخل تليجرام بنجاح.'
+            : 'تمت المزامنة السحابية وإرسال النسخة الكاملة إلى تليجرام بنجاح.'
+          : 'تم إرسال نسخة PDF إلى تليجرام بنجاح.',
       );
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'تعذر إرسال النسخة إلى تليجرام.';
+      const message = err instanceof Error ? err.message : 'تعذر المزامنة مع تليجرام.';
       const next: TelegramBackupConfig = {
         ...savedConfig,
         lastBackupStatus: 'error',
@@ -245,7 +449,7 @@ export function TelegramBackupCard({
     try {
       const restored = await fetchLatestBackupFromTelegram(savedConfig);
       setPendingRestore(restored);
-      onNotify('info', 'تم تحميل آخر نسخة احتياطية من تليجرام بنجاح — اختر طريقة الاستعادة.');
+      onNotify('info', 'تم جلب أحدث نسخة من سحابة تليجرام — اختر طريقة الاستعادة.');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'تعذر استرجاع النسخة من تليجرام.');
     } finally {
@@ -257,48 +461,44 @@ export function TelegramBackupCard({
     if (!pendingRestore) return;
     const label =
       mode === 'replace'
-        ? 'استبدال كافة البيانات بالنسخة المسترجعة من تليجرام'
-        : 'دمج النسخة المسترجعة من تليجرام مع البيانات الحالية';
+        ? 'استبدال كافة البيانات بالنسخة المسترجعة من سحابة تليجرام'
+        : 'دمج النسخة المسترجعة من سحابة تليجرام مع البيانات الحالية';
     runWithOptionalGuard(label, () => {
       onImportDatabase(pendingRestore.database, mode);
+      if (savedConfig && mode === 'replace') {
+        saveTelegramBackupConfig(
+          {
+            ...savedConfig,
+            lastSyncedChecksum: pendingRestore.checksum,
+            lastBackupStatus: 'success',
+            lastBackupError: null,
+          },
+          scopeKey,
+        );
+      }
       setPendingRestore(null);
       setErrorMsg(null);
     });
   };
 
-  const handleToggleAutoBackup = () => {
+  const updateSavedFlag = (patch: Partial<TelegramBackupConfig>, message?: string) => {
     if (!savedConfig) return;
-    const next: TelegramBackupConfig = {
-      ...savedConfig,
-      autoBackupEnabled: !savedConfig.autoBackupEnabled,
-    };
+    const next: TelegramBackupConfig = { ...savedConfig, ...patch };
     saveTelegramBackupConfig(next, scopeKey);
     setSavedConfig(next);
-    onNotify(
-      'info',
-      next.autoBackupEnabled
-        ? 'تم تفعيل النسخ الاحتياطي التلقائي إلى تليجرام.'
-        : 'تم إيقاف النسخ الاحتياطي التلقائي إلى تليجرام.',
-    );
-  };
-
-  const handleIntervalChange = (interval: TelegramBackupInterval) => {
-    if (!savedConfig) return;
-    const next: TelegramBackupConfig = {
-      ...savedConfig,
-      autoBackupIntervalMinutes: interval,
-    };
-    saveTelegramBackupConfig(next, scopeKey);
-    setSavedConfig(next);
+    if (message) onNotify('info', message);
   };
 
   const handleDisconnect = () => {
-    runWithOptionalGuard('فصل ربط النسخ الاحتياطي عن تليجرام', () => {
+    runWithOptionalGuard('فصل ربط المزامنة السحابية عن تليجرام', () => {
+      pollCancelRef.current = true;
+      setPollingChat(false);
       clearTelegramBackupConfig(scopeKey);
       setSavedConfig(null);
       setBotToken('');
       setChatId('');
       setShowSetupForm(true);
+      setPendingBotUsername(null);
       setConfirmDisconnect(false);
       setPendingRestore(null);
       setErrorMsg(null);
@@ -307,35 +507,41 @@ export function TelegramBackupCard({
   };
 
   return (
-    <section className="bg-white dark:bg-navy-900 border border-sky-500/30 dark:border-sky-500/25 rounded-2xl p-6 space-y-5 shadow-sm">
+    <section className="bg-white dark:bg-navy-900 border border-sky-500/35 dark:border-sky-500/30 rounded-2xl p-6 space-y-5 shadow-sm">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="flex items-start gap-3">
           <div className="w-11 h-11 rounded-xl border bg-sky-500/12 border-sky-500/35 text-sky-600 dark:text-sky-400 flex items-center justify-center shrink-0">
-            <Send className="w-5 h-5" />
+            <Cloud className="w-5 h-5" />
           </div>
           <div>
             <h2 className="text-base font-bold text-navy-900 dark:text-[#f4f1e8]">
-              النسخ الاحتياطي عبر تليجرام
+              المزامنة السحابية عبر تليجرام
             </h2>
             <p className="text-xs text-slate-500 dark:text-[#8ea0b3] mt-0.5 leading-relaxed">
-              أرسل نسخة احتياطية كاملة مباشرة إلى حسابك على تليجرام أو استعدها في أي وقت بضغطة زر.
+              أنشئ بوت تليجرام خاصاً بحسابك لتخزين ومزامنة بياناتك سحابياً واستعادتها تلقائياً أو عند الحاجة.
             </p>
           </div>
         </div>
 
         <div
           className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border self-start sm:self-center whitespace-nowrap ${
-            savedConfig
-              ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-700 dark:text-emerald-300'
-              : 'bg-[#faf8f2] dark:bg-navy-950 border-[#e4decf] dark:border-navy-700 text-slate-600 dark:text-[#8ea0b3]'
+            savedConfig?.cloudSyncEnabled
+              ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-700 dark:text-emerald-300'
+              : savedConfig
+                ? 'bg-sky-500/10 border-sky-500/30 text-sky-700 dark:text-sky-300'
+                : 'bg-[#faf8f2] dark:bg-navy-950 border-[#e4decf] dark:border-navy-700 text-slate-600 dark:text-[#8ea0b3]'
           }`}
         >
           {savedConfig ? (
             <>
               <CheckCircle2 className="w-3.5 h-3.5" />
               <span>
-                {savedConfig.botUsername ? `مربوط (@${savedConfig.botUsername})` : 'مربوط وجاهز'}
+                {savedConfig.cloudSyncEnabled
+                  ? savedConfig.botUsername
+                    ? `متزامن (@${savedConfig.botUsername})`
+                    : 'سحابة تليجرام نشطة'
+                  : 'مربوط (مزامنة يدوية)'}
               </span>
             </>
           ) : (
@@ -344,51 +550,63 @@ export function TelegramBackupCard({
         </div>
       </div>
 
-      {/* Quick Share without Bot */}
-      <div className="rounded-xl bg-sky-500/5 dark:bg-sky-950/20 border border-sky-500/20 p-4 space-y-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <p className="text-xs font-bold text-navy-900 dark:text-[#f4f1e8]">
-              مشاركة فورية بدون إنشاء بوت
+      {/* Primary CTA: Create Bot Inside Telegram */}
+      {!savedConfig && (
+        <div className="rounded-xl border border-sky-500/30 bg-sky-500/8 dark:bg-sky-950/25 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-0.5">
+            <p className="text-sm font-bold text-navy-900 dark:text-[#f4f1e8] flex items-center gap-1.5">
+              <Bot className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
+              <span>أنشئ بوت تليجرام خاصاً بحسابك</span>
             </p>
-            <p className="text-[11px] text-slate-500 dark:text-[#8ea0b3] mt-0.5">
-              أرسل النسخة الاحتياطية مباشرة إلى «الرسائل المحفوظة» في تطبيق تليجرام على هاتفك.
+            <p className="text-xs text-slate-600 dark:text-[#a8b6c5] leading-relaxed">
+              يتم إنشاء البوت رسمياً داخل تليجرام عبر <span className="font-mono font-semibold">@BotFather</span> ليبقى ملكك وحدك، ثم يُربط تلقائياً بالمزامنة السحابية.
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void handleQuickShare('json')}
-              disabled={busyAction !== null}
-              className="btn-press inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-sky-600 hover:bg-sky-500 text-white transition-colors disabled:opacity-60"
-            >
-              {busyAction === 'quick_json' ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Share2 className="w-3.5 h-3.5" />
-              )}
-              <span>مشاركة JSON لتليجرام</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleQuickShare('pdf')}
-              disabled={busyAction !== null}
-              className="btn-press inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold border border-sky-500/40 bg-white dark:bg-navy-900 hover:bg-sky-500/10 text-sky-700 dark:text-sky-300 transition-colors disabled:opacity-60"
-            >
-              {busyAction === 'quick_pdf' ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <FileText className="w-3.5 h-3.5" />
-              )}
-              <span>مشاركة PDF</span>
-            </button>
-          </div>
-        </div>
-      </div>
 
-      {/* Connected Controls */}
+          <button
+            type="button"
+            onClick={handleOpenCreateBot}
+            className="btn-press inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold transition-colors whitespace-nowrap shrink-0"
+          >
+            <Bot className="w-4 h-4" />
+            <span>إنشاء بوت داخل تليجرام</span>
+            <ExternalLink className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Connected Cloud Sync Dashboard */}
       {savedConfig && (
         <div className="space-y-4">
+          {/* Cloud Sync Metrics Strip */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 rounded-xl bg-[#faf8f2] dark:bg-navy-950 border border-[#e4decf] dark:border-navy-700/80 p-3.5 text-xs">
+            <div>
+              <p className="text-slate-500 dark:text-[#8ea0b3]">آخر مزامنة سحابية</p>
+              <p className="font-bold text-navy-900 dark:text-[#f4f1e8] mt-0.5">
+                {savedConfig.lastBackupAt ? formatDateTimeArabic(savedConfig.lastBackupAt) : 'لم تبدأ بعد'}
+              </p>
+            </div>
+            <div>
+              <p className="text-slate-500 dark:text-[#8ea0b3]">عدد المزامنات</p>
+              <p className="font-bold font-mono tabular-nums text-navy-900 dark:text-[#f4f1e8] mt-0.5">
+                {savedConfig.syncCount ?? 0}
+              </p>
+            </div>
+            <div>
+              <p className="text-slate-500 dark:text-[#8ea0b3]">بصمة السحابة</p>
+              <p className="font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-300 mt-0.5">
+                {savedConfig.lastSyncedChecksum ?? '—'}
+              </p>
+            </div>
+            <div>
+              <p className="text-slate-500 dark:text-[#8ea0b3]">نقطة التثبيت</p>
+              <p className="font-bold text-sky-700 dark:text-sky-300 mt-0.5">
+                {savedConfig.lastPinnedMessageId ? 'مثبتة داخل البوت' : 'جاهزة للتثبيت'}
+              </p>
+            </div>
+          </div>
+
+          {/* Primary Sync & Restore Actions */}
           <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
@@ -401,21 +619,7 @@ export function TelegramBackupCard({
               ) : (
                 <CloudUpload className="w-4 h-4" />
               )}
-              <span>إرسال نسخة كاملة (JSON) إلى تليجرام</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void handleSendBackup('pdf')}
-              disabled={busyAction !== null}
-              className="btn-press inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold border border-[#d8d0bd] dark:border-navy-600 bg-[#faf8f2] dark:bg-navy-950 text-navy-900 dark:text-[#f4f1e8] hover:border-sky-500/50 transition-colors disabled:opacity-60"
-            >
-              {busyAction === 'send_pdf' ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <FileText className="w-4 h-4" />
-              )}
-              <span>إرسال PDF</span>
+              <span>مزامنة سحابية الآن</span>
             </button>
 
             <button
@@ -427,26 +631,118 @@ export function TelegramBackupCard({
               {busyAction === 'restore' ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
               ) : (
-                <Download className="w-4 h-4" />
+                <CloudDownload className="w-4 h-4" />
               )}
-              <span>استعادة آخر نسخة من تليجرام</span>
+              <span>استعادة من سحابة تليجرام</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleSendBackup('pdf')}
+              disabled={busyAction !== null}
+              className="btn-press inline-flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-xl text-xs font-bold border border-[#d8d0bd] dark:border-navy-600 bg-[#faf8f2] dark:bg-navy-950 text-navy-900 dark:text-[#f4f1e8] hover:border-sky-500/50 transition-colors disabled:opacity-60"
+            >
+              {busyAction === 'send_pdf' ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <FileText className="w-4 h-4" />
+              )}
+              <span>إرسال PDF</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleCopyPairingCode}
+              className="btn-press inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-xl text-xs font-bold border border-sky-500/35 bg-sky-500/10 hover:bg-sky-500/20 text-sky-700 dark:text-sky-300 transition-colors"
+            >
+              {copiedField === 'pairing' ? (
+                <Check className="w-3.5 h-3.5" />
+              ) : (
+                <Copy className="w-3.5 h-3.5" />
+              )}
+              <span>نسخ كود الربط لجهاز آخر</span>
             </button>
           </div>
 
-          {/* Auto-backup toggle & last sync info */}
-          <div className="rounded-xl bg-[#faf8f2] dark:bg-navy-950 border border-[#e4decf] dark:border-navy-700/80 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="space-y-1">
+          {/* Toggles: Real-time Cloud Sync & Auto-Restore on Startup */}
+          <div className="divide-y divide-[#ece7da] dark:divide-navy-800 rounded-xl bg-[#faf8f2] dark:bg-navy-950 border border-[#e4decf] dark:border-navy-700/80 overflow-hidden">
+            <div className="p-3.5 flex items-center justify-between gap-3">
+              <div>
+                <p className="text-xs font-bold text-navy-900 dark:text-[#f4f1e8] flex items-center gap-1.5">
+                  <RefreshCw className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+                  <span>مزامنة سحابية تلقائية عند كل تعديل</span>
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-[#8ea0b3] mt-0.5">
+                  يرفع ويثبت أحدث نسخة تلقائياً على تليجرام بعد أي إضافة أو تعديل أو حذف (خلال ثوانٍ).
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={savedConfig.cloudSyncEnabled}
+                onClick={() =>
+                  updateSavedFlag(
+                    { cloudSyncEnabled: !savedConfig.cloudSyncEnabled },
+                    !savedConfig.cloudSyncEnabled
+                      ? 'تم تفعيل المزامنة السحابية التلقائية على التليجرام.'
+                      : 'تم إيقاف المزامنة السحابية التلقائية.',
+                  )
+                }
+                className={`btn-press px-3.5 py-1.5 rounded-xl text-xs font-bold shrink-0 transition-colors ${
+                  savedConfig.cloudSyncEnabled
+                    ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                    : 'bg-slate-200 dark:bg-navy-800 text-slate-700 dark:text-[#cbd5e1]'
+                }`}
+              >
+                {savedConfig.cloudSyncEnabled ? 'مفعّل' : 'متوقف'}
+              </button>
+            </div>
+
+            <div className="p-3.5 flex items-center justify-between gap-3">
+              <div>
+                <p className="text-xs font-bold text-navy-900 dark:text-[#f4f1e8]">
+                  استعادة تلقائية عند فتح التطبيق
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-[#8ea0b3] mt-0.5">
+                  يفحص النسخة المثبتة على تليجرام عند التشغيل ويستعيدها تلقائياً إذا كان الجهاز فارغاً أو توجد نسخة أحدث.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={savedConfig.autoRestoreOnStart}
+                onClick={() =>
+                  updateSavedFlag(
+                    { autoRestoreOnStart: !savedConfig.autoRestoreOnStart },
+                    !savedConfig.autoRestoreOnStart
+                      ? 'تم تفعيل الاستعادة التلقائية من تليجرام عند فتح التطبيق.'
+                      : 'تم إيقاف الاستعادة التلقائية.',
+                  )
+                }
+                className={`btn-press px-3.5 py-1.5 rounded-xl text-xs font-bold shrink-0 transition-colors ${
+                  savedConfig.autoRestoreOnStart
+                    ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                    : 'bg-slate-200 dark:bg-navy-800 text-slate-700 dark:text-[#cbd5e1]'
+                }`}
+              >
+                {savedConfig.autoRestoreOnStart ? 'مفعّل' : 'متوقف'}
+              </button>
+            </div>
+
+            <div className="p-3.5 flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-xs font-bold text-navy-900 dark:text-[#f4f1e8]">
-                  النسخ الاحتياطي التلقائي إلى تليجرام
+                  نسخ احتياطي دوري إضافي:
                 </span>
                 <select
                   value={savedConfig.autoBackupIntervalMinutes}
                   onChange={(e) =>
-                    handleIntervalChange(Number(e.target.value) as TelegramBackupInterval)
+                    updateSavedFlag({
+                      autoBackupIntervalMinutes: Number(e.target.value) as TelegramBackupInterval,
+                    })
                   }
                   disabled={!savedConfig.autoBackupEnabled}
-                  aria-label="فترة النسخ الاحتياطي التلقائي"
+                  aria-label="فترة النسخ الاحتياطي الدوري"
                   className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-white dark:bg-navy-900 border border-[#d8d0bd] dark:border-navy-700 text-navy-900 dark:text-[#f4f1e8] disabled:opacity-50"
                 >
                   {INTERVAL_OPTIONS.map((opt) => (
@@ -456,39 +752,30 @@ export function TelegramBackupCard({
                   ))}
                 </select>
               </div>
-              <p className="text-[11px] text-slate-500 dark:text-[#8ea0b3]">
-                {savedConfig.lastBackupAt
-                  ? `آخر إرسال: ${formatDateTimeArabic(savedConfig.lastBackupAt)}${
-                      savedConfig.lastBackupFormat
-                        ? ` (${savedConfig.lastBackupFormat.toUpperCase()})`
-                        : ''
-                    }`
-                  : 'لم يتم إرسال نسخة احتياطية عبر البوت بعد.'}
-              </p>
-            </div>
-
-            <div className="flex items-center gap-2 self-start sm:self-center">
-              <button
-                type="button"
-                role="switch"
-                aria-checked={savedConfig.autoBackupEnabled}
-                onClick={handleToggleAutoBackup}
-                className={`btn-press px-4 py-2 rounded-xl text-xs font-bold transition-colors ${
-                  savedConfig.autoBackupEnabled
-                    ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
-                    : 'bg-slate-200 dark:bg-navy-800 text-slate-700 dark:text-[#cbd5e1] hover:bg-slate-300 dark:hover:bg-navy-700'
-                }`}
-              >
-                {savedConfig.autoBackupEnabled ? 'مفعّل' : 'متوقف'}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setShowSetupForm((v) => !v)}
-                className="px-3 py-2 rounded-xl text-xs font-semibold border border-[#d8d0bd] dark:border-navy-700 bg-white dark:bg-navy-900 text-navy-900 dark:text-[#dfe6ee] hover:border-sky-500/50 transition-colors"
-              >
-                {showSetupForm ? 'إخفاء الإعدادات' : 'تعديل الربط'}
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={savedConfig.autoBackupEnabled}
+                  onClick={() =>
+                    updateSavedFlag({ autoBackupEnabled: !savedConfig.autoBackupEnabled })
+                  }
+                  className={`btn-press px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors ${
+                    savedConfig.autoBackupEnabled
+                      ? 'bg-sky-600 hover:bg-sky-500 text-white'
+                      : 'bg-slate-200 dark:bg-navy-800 text-slate-700 dark:text-[#cbd5e1]'
+                  }`}
+                >
+                  {savedConfig.autoBackupEnabled ? 'مفعّل' : 'متوقف'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowSetupForm((v) => !v)}
+                  className="px-3 py-1.5 rounded-xl text-xs font-semibold border border-[#d8d0bd] dark:border-navy-700 bg-white dark:bg-navy-900 text-navy-900 dark:text-[#dfe6ee] hover:border-sky-500/50 transition-colors"
+                >
+                  {showSetupForm ? 'إخفاء الإعدادات' : 'إدارة البوت'}
+                </button>
+              </div>
             </div>
           </div>
 
@@ -497,12 +784,12 @@ export function TelegramBackupCard({
             <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-4 space-y-3">
               <div>
                 <p className="text-xs font-bold text-emerald-800 dark:text-emerald-200">
-                  تم تحميل النسخة الاحتياطية من تليجرام بنجاح:
+                  تم جلب النسخة السحابية من ({SOURCE_LABELS[pendingRestore.source]}):
                 </p>
                 <p className="text-xs text-emerald-700 dark:text-emerald-300 mt-0.5">
-                  الملف: <span className="font-mono">{pendingRestore.fileName}</span> ·{' '}
                   <strong>{pendingRestore.database.contacts.length}</strong> حساب و{' '}
-                  <strong>{pendingRestore.database.transactions.length}</strong> عملية
+                  <strong>{pendingRestore.database.transactions.length}</strong> عملية · بصمة:{' '}
+                  <span className="font-mono font-bold">{pendingRestore.checksum}</span>
                   {pendingRestore.sentAt ? ` · ${formatDateTimeArabic(pendingRestore.sentAt)}` : ''}.
                 </p>
               </div>
@@ -534,22 +821,122 @@ export function TelegramBackupCard({
         </div>
       )}
 
-      {/* Bot Setup Form */}
+      {/* Guided Bot Creation & Pairing Form */}
       {showSetupForm && (
         <div className="rounded-xl bg-[#faf8f2] dark:bg-navy-950 border border-[#e4decf] dark:border-navy-700/80 p-4 space-y-4">
-          <div className="space-y-1">
+          {/* Guided suggested bot identity */}
+          {showCreateGuide && (
+            <div className="rounded-xl bg-white dark:bg-navy-900 border border-sky-500/30 p-3.5 space-y-3">
+              <p className="text-xs font-bold text-navy-900 dark:text-[#f4f1e8]">
+                بيانات جاهزة للنسخ داخل @BotFather (بعد إرسال <span className="font-mono">/newbot</span>):
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div className="flex items-center justify-between gap-2 rounded-lg bg-[#faf8f2] dark:bg-navy-950 border border-[#e4decf] dark:border-navy-700 px-3 py-2">
+                  <div className="min-w-0">
+                    <p className="text-[10px] text-slate-500 dark:text-[#8ea0b3]">اسم البوت المقترح</p>
+                    <p className="text-xs font-bold text-navy-900 dark:text-[#f4f1e8] truncate">
+                      {suggestedBot.displayName}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void copyText('botName', suggestedBot.displayName, 'اسم البوت')}
+                    className="p-1.5 rounded-lg border border-[#d8d0bd] dark:border-navy-700 bg-white dark:bg-navy-900 text-sky-600 dark:text-sky-400 shrink-0"
+                    aria-label="نسخ اسم البوت"
+                  >
+                    {copiedField === 'botName' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 rounded-lg bg-[#faf8f2] dark:bg-navy-950 border border-[#e4decf] dark:border-navy-700 px-3 py-2">
+                  <div className="min-w-0">
+                    <p className="text-[10px] text-slate-500 dark:text-[#8ea0b3]">معرّف البوت المقترح</p>
+                    <p className="text-xs font-mono font-bold text-navy-900 dark:text-[#f4f1e8] truncate" dir="ltr">
+                      {suggestedBot.username}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void copyText('botUser', suggestedBot.username, 'معرّف البوت')}
+                    className="p-1.5 rounded-lg border border-[#d8d0bd] dark:border-navy-700 bg-white dark:bg-navy-900 text-sky-600 dark:text-sky-400 shrink-0"
+                    aria-label="نسخ معرّف البوت"
+                  >
+                    {copiedField === 'botUser' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-[#8ea0b3]">
+                بعدها انسخ <strong>رمز البوت (HTTP API Token)</strong> الذي يرسله لك <span className="font-mono">@BotFather</span> والصقه في الحقل أدناه ثم اضغط «تحقق وتفعيل المزامنة».
+              </p>
+            </div>
+          )}
+
+          {/* Auto-poll waiting banner */}
+          {pendingBotUsername && (
+            <div className="rounded-xl border border-sky-500/40 bg-sky-500/10 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                {pollingChat ? (
+                  <Loader2 className="w-4 h-4 animate-spin text-sky-600 dark:text-sky-400 mt-0.5 shrink-0" />
+                ) : (
+                  <Bot className="w-4 h-4 text-sky-600 dark:text-sky-400 mt-0.5 shrink-0" />
+                )}
+                <div className="text-xs text-navy-900 dark:text-[#f4f1e8]">
+                  <p className="font-bold">
+                    {pollingChat
+                      ? `بانتظار ضغطك على «ابدأ / Start» في البوت @${pendingBotUsername}...`
+                      : `افتح البوت @${pendingBotUsername} واضغط «ابدأ / Start»`}
+                  </p>
+                  <p className="text-[11px] text-slate-600 dark:text-[#a8b6c5] mt-0.5">
+                    فور الضغط سيتعرف التطبيق على حسابك ويفعّل المزامنة السحابية ويرفع أول نسخة تلقائياً.
+                  </p>
+                </div>
+              </div>
+              <a
+                href={`https://t.me/${pendingBotUsername}?start=sync`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="btn-press inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold whitespace-nowrap shrink-0"
+              >
+                <span>فتح البوت الآن</span>
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-xs font-bold text-navy-900 dark:text-[#f4f1e8] flex items-center gap-1.5">
               <KeyRound className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
-              <span>ربط بوت تليجرام الشخصي (للإرسال التلقائي والاستعادة)</span>
+              <span>إعدادات بوت تليجرام الخاص بالحساب</span>
             </p>
-            <p className="text-[11px] text-slate-500 dark:text-[#8ea0b3] leading-relaxed">
-              1) افتح <span className="font-mono font-semibold">@BotFather</span> في تليجرام وأرسل{' '}
-              <span className="font-mono font-semibold">/newbot</span> لإنشاء بوت خاص بك، ثم انسخ الرمز (Token).
-              <br />
-              2) افتح البوت الجديد واضغط <strong>ابدأ / Start</strong>، ثم اضغط{' '}
-              <strong>«اكتشاف المعرّف تلقائياً»</strong> أدناه.
-            </p>
+            <button
+              type="button"
+              onClick={() => setPairingInputOpen((v) => !v)}
+              className="text-[11px] font-bold text-sky-700 dark:text-sky-400 hover:underline"
+            >
+              {pairingInputOpen ? 'إخفاء كود الربط' : 'لديك كود ربط من جهاز آخر؟'}
+            </button>
           </div>
+
+          {pairingInputOpen && (
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="password"
+                dir="ltr"
+                autoComplete="off"
+                value={pairingInput}
+                onChange={(e) => setPairingInput(e.target.value)}
+                placeholder="TGPAIR:123456:AAH...|123456789"
+                className="flex-1 px-3 py-2 rounded-xl bg-white dark:bg-navy-900 border border-[#d8d0bd] dark:border-navy-700 text-xs font-mono text-navy-900 dark:text-[#f4f1e8]"
+              />
+              <button
+                type="button"
+                onClick={handleApplyPairingCode}
+                className="px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold whitespace-nowrap"
+              >
+                تطبيق الكود
+              </button>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
             <div>
@@ -586,7 +973,7 @@ export function TelegramBackupCard({
                 htmlFor={`tg-chat-${scopeKey ?? 'default'}`}
                 className="block text-xs font-semibold text-navy-900 dark:text-[#dfe6ee] mb-1.5"
               >
-                معرّف المحادثة (Chat ID)
+                معرّف المحادثة (تلقائي أو يدوي)
               </label>
               <div className="flex gap-2">
                 <input
@@ -596,7 +983,7 @@ export function TelegramBackupCard({
                   autoComplete="off"
                   value={chatId}
                   onChange={(e) => setChatId(e.target.value)}
-                  placeholder="مثال: 123456789"
+                  placeholder="يُكتشف تلقائياً عند الضغط على Start"
                   className="min-w-0 flex-1 px-3.5 py-2.5 rounded-xl bg-white dark:bg-navy-900 border border-[#d8d0bd] dark:border-navy-700 text-xs font-mono text-navy-900 dark:text-[#f4f1e8] focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500"
                 />
                 <button
@@ -617,26 +1004,21 @@ export function TelegramBackupCard({
           </div>
 
           {discoveredChats.length > 0 && (
-            <div className="space-y-1.5">
-              <p className="text-[11px] font-semibold text-slate-600 dark:text-[#a8b6c5]">
-                اختر المحادثة المطلوبة:
-              </p>
-              <div className="flex flex-wrap gap-2">
-                {discoveredChats.map((chat) => (
-                  <button
-                    key={chat.id}
-                    type="button"
-                    onClick={() => setChatId(chat.id)}
-                    className={`px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors ${
-                      chatId.trim() === chat.id
-                        ? 'bg-sky-600 border-sky-600 text-white'
-                        : 'bg-white dark:bg-navy-900 border-[#d8d0bd] dark:border-navy-700 text-navy-900 dark:text-[#dfe6ee] hover:border-sky-500/50'
-                    }`}
-                  >
-                    {chat.title} ({CHAT_TYPE_LABELS[chat.type]})
-                  </button>
-                ))}
-              </div>
+            <div className="flex flex-wrap gap-2">
+              {discoveredChats.map((chat) => (
+                <button
+                  key={chat.id}
+                  type="button"
+                  onClick={() => setChatId(chat.id)}
+                  className={`px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors ${
+                    chatId.trim() === chat.id
+                      ? 'bg-sky-600 border-sky-600 text-white'
+                      : 'bg-white dark:bg-navy-900 border-[#d8d0bd] dark:border-navy-700 text-navy-900 dark:text-[#dfe6ee]'
+                  }`}
+                >
+                  {chat.title} ({CHAT_TYPE_LABELS[chat.type]})
+                </button>
+              ))}
             </div>
           )}
 
@@ -644,7 +1026,7 @@ export function TelegramBackupCard({
             <button
               type="button"
               onClick={() => void handleConnectAndSave()}
-              disabled={busyAction !== null}
+              disabled={busyAction !== null || pollingChat}
               className="btn-press inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold bg-sky-600 hover:bg-sky-500 text-white transition-colors disabled:opacity-60"
             >
               {busyAction === 'connect' ? (
@@ -652,7 +1034,7 @@ export function TelegramBackupCard({
               ) : (
                 <Send className="w-4 h-4" />
               )}
-              <span>{savedConfig ? 'تحديث واختبار الربط' : 'اختبار وحفظ الربط'}</span>
+              <span>{savedConfig ? 'تحديث واختبار المزامنة' : 'تحقق وتفعيل المزامنة السحابية'}</span>
             </button>
 
             {savedConfig && !confirmDisconnect && (
@@ -688,6 +1070,41 @@ export function TelegramBackupCard({
         </div>
       )}
 
+      {/* Quick Share without Bot */}
+      <div className="rounded-xl bg-[#faf8f2] dark:bg-navy-950/70 border border-[#e4decf] dark:border-navy-800 px-4 py-3 flex flex-wrap items-center justify-between gap-2.5">
+        <p className="text-[11px] font-semibold text-slate-600 dark:text-[#a8b6c5]">
+          أو شارك نسخة فورية إلى «الرسائل المحفوظة» بدون بوت:
+        </p>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void handleQuickShare('json')}
+            disabled={busyAction !== null}
+            className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-sky-500/35 bg-white dark:bg-navy-900 hover:bg-sky-500/10 text-[11px] font-bold text-sky-700 dark:text-sky-300 disabled:opacity-60"
+          >
+            {busyAction === 'quick_json' ? (
+              <Loader2 className="w-3 h-3 animate-spin" />
+            ) : (
+              <Share2 className="w-3 h-3" />
+            )}
+            <span>مشاركة JSON</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleQuickShare('pdf')}
+            disabled={busyAction !== null}
+            className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-sky-500/35 bg-white dark:bg-navy-900 hover:bg-sky-500/10 text-[11px] font-bold text-sky-700 dark:text-sky-300 disabled:opacity-60"
+          >
+            {busyAction === 'quick_pdf' ? (
+              <Loader2 className="w-3 h-3 animate-spin" />
+            ) : (
+              <FileText className="w-3 h-3" />
+            )}
+            <span>مشاركة PDF</span>
+          </button>
+        </div>
+      </div>
+
       {errorMsg && (
         <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3.5 text-xs text-rose-700 dark:text-rose-300 leading-relaxed">
           {errorMsg}
@@ -698,13 +1115,13 @@ export function TelegramBackupCard({
         <p className="flex items-center gap-1.5">
           <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
           <span>
-            يُحفظ رمز البوت محلياً على جهازك فقط، ولا يُرفع إلى أي خادم وسيط أو داخل ملفات النسخ الاحتياطية.
+            البوت ملك حسابك الشخصي؛ يبقى رمز البوت على جهازك فقط ولا يُرفع لأي خادم وسيط أو داخل ملفات النسخ الاحتياطية.
           </span>
         </p>
         {isProtected && savedConfig && (
           <p className="flex items-center gap-1.5 shrink-0">
             <Lock className="w-3.5 h-3.5 text-gold-600 dark:text-gold-400 shrink-0" />
-            <span>الاستعادة وفصل الربط محميان بقفل الأمان.</span>
+            <span>الاستعادة ونسخ كود الربط محميان بقفل الأمان.</span>
           </p>
         )}
       </div>

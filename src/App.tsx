@@ -58,7 +58,9 @@ import {
   saveOpfsBackup,
   subscribeToCrossTabUpdates,
 } from './lib/storage';
+import { computeLedgerChecksum } from './lib/embeddedVault';
 import {
+  fetchLatestBackupFromTelegram,
   loadTelegramBackupConfig,
   saveTelegramBackupConfig,
   shouldRunAutoTelegramBackup,
@@ -331,6 +333,8 @@ export default function App() {
   const prevScopeRef = useRef<string | null>(null);
   const zipRefreshTimerRef = useRef<number | null>(null);
   const telegramAutoBackupBusyRef = useRef(false);
+  const telegramSyncTimerRef = useRef<number | null>(null);
+  const telegramStartupCheckedScopeRef = useRef<string | null>(null);
   const zipIdleHandleRef = useRef<number | null>(null);
   const isGeneratingZipBgRef = useRef(false);
   const toastTimersRef = useRef<Set<number>>(new Set());
@@ -388,6 +392,11 @@ export default function App() {
       window.clearTimeout(zipRefreshTimerRef.current);
       zipRefreshTimerRef.current = null;
     }
+    if (telegramSyncTimerRef.current !== null) {
+      window.clearTimeout(telegramSyncTimerRef.current);
+      telegramSyncTimerRef.current = null;
+    }
+    telegramStartupCheckedScopeRef.current = null;
     const idleWin = window as IdleWindow;
     if (zipIdleHandleRef.current !== null && idleWin.cancelIdleCallback) {
       idleWin.cancelIdleCallback(zipIdleHandleRef.current);
@@ -824,9 +833,72 @@ export default function App() {
         scheduleMerchantCloudSync(updated, targetScope);
         if (!isDemoSessionRef.current && targetScope === activeScopeRef.current) {
           const tgCfg = loadTelegramBackupConfig(targetScope);
-          if (shouldRunAutoTelegramBackup(tgCfg) && tgCfg && !telegramAutoBackupBusyRef.current) {
+          if (tgCfg?.cloudSyncEnabled) {
+            const currentChecksum = computeLedgerChecksum(updated);
+            if (currentChecksum !== tgCfg.lastSyncedChecksum) {
+              if (telegramSyncTimerRef.current !== null) {
+                window.clearTimeout(telegramSyncTimerRef.current);
+              }
+              telegramSyncTimerRef.current = window.setTimeout(() => {
+                telegramSyncTimerRef.current = null;
+                if (activeScopeRef.current !== targetScope || isDemoSessionRef.current) return;
+                const latestCfg = loadTelegramBackupConfig(targetScope);
+                const latestDb = databaseRef.current;
+                if (!latestCfg || !latestCfg.cloudSyncEnabled || !latestDb) return;
+                if (telegramAutoBackupBusyRef.current) return;
+                const latestChk = computeLedgerChecksum(latestDb);
+                if (latestChk === latestCfg.lastSyncedChecksum) return;
+                telegramAutoBackupBusyRef.current = true;
+                void uploadBackupToTelegram(
+                  latestCfg,
+                  latestDb,
+                  'json',
+                  'مزامنة سحابية تلقائية',
+                  { pinAsLatest: true, silent: true },
+                )
+                  .then((res) => {
+                    const postCfg = loadTelegramBackupConfig(targetScope);
+                    if (!postCfg || postCfg.botToken !== latestCfg.botToken) return;
+                    saveTelegramBackupConfig(
+                      {
+                        ...postCfg,
+                        lastBackupAt: res.sentAt,
+                        lastBackupFileId: res.fileId ?? postCfg.lastBackupFileId ?? null,
+                        lastBackupFileName: res.fileName,
+                        lastBackupFormat: 'json',
+                        lastBackupStatus: 'success',
+                        lastBackupError: null,
+                        lastSyncedChecksum: res.checksum,
+                        lastPinnedMessageId: res.pinned
+                          ? res.messageId
+                          : postCfg.lastPinnedMessageId ?? null,
+                        syncCount: (postCfg.syncCount ?? 0) + 1,
+                      },
+                      targetScope,
+                    );
+                  })
+                  .catch(() => {
+                    const postCfg = loadTelegramBackupConfig(targetScope);
+                    if (!postCfg || postCfg.botToken !== latestCfg.botToken) return;
+                    saveTelegramBackupConfig(
+                      {
+                        ...postCfg,
+                        lastBackupStatus: 'error',
+                      },
+                      targetScope,
+                    );
+                  })
+                  .finally(() => {
+                    telegramAutoBackupBusyRef.current = false;
+                  });
+              }, 8000);
+            }
+          } else if (shouldRunAutoTelegramBackup(tgCfg) && tgCfg && !telegramAutoBackupBusyRef.current) {
             telegramAutoBackupBusyRef.current = true;
-            void uploadBackupToTelegram(tgCfg, updated, 'json', 'نسخ احتياطي تلقائي')
+            void uploadBackupToTelegram(tgCfg, updated, 'json', 'نسخ احتياطي تلقائي', {
+              pinAsLatest: true,
+              silent: true,
+            })
               .then((res) => {
                 const latestCfg = loadTelegramBackupConfig(targetScope);
                 if (!latestCfg || latestCfg.botToken !== tgCfg.botToken) return;
@@ -839,6 +911,11 @@ export default function App() {
                     lastBackupFormat: 'json',
                     lastBackupStatus: 'success',
                     lastBackupError: null,
+                    lastSyncedChecksum: res.checksum,
+                    lastPinnedMessageId: res.pinned
+                      ? res.messageId
+                      : latestCfg.lastPinnedMessageId ?? null,
+                    syncCount: (latestCfg.syncCount ?? 0) + 1,
                   },
                   targetScope,
                 );
@@ -918,11 +995,88 @@ export default function App() {
     };
   }, [isDemoSession, loadedScopeKey, refreshDiagnostics]);
 
+  // Automatic startup restore check against Telegram Cloud Sync pinned backup
+  useEffect(() => {
+    if (!loadedScopeKey || isDemoSession) return;
+    if (telegramStartupCheckedScopeRef.current === loadedScopeKey) return;
+    const tgCfg = loadTelegramBackupConfig(loadedScopeKey);
+    if (!tgCfg || !tgCfg.autoRestoreOnStart) return;
+    telegramStartupCheckedScopeRef.current = loadedScopeKey;
+    let active = true;
+
+    void fetchLatestBackupFromTelegram(tgCfg)
+      .then(async (remote) => {
+        if (!active || activeScopeRef.current !== loadedScopeKey) return;
+        const currentDb = databaseRef.current;
+        if (!currentDb) return;
+        const localChecksum = computeLedgerChecksum(currentDb);
+        if (remote.checksum === localChecksum) return;
+
+        const localIsEmpty =
+          currentDb.contacts.length === 0 && currentDb.transactions.length === 0;
+        const remoteIsNewer =
+          Boolean(remote.database.lastSavedAt) &&
+          remote.database.lastSavedAt > (currentDb.lastSavedAt || '');
+        if (!localIsEmpty && !remoteIsNewer) return;
+
+        if (!localIsEmpty) {
+          const snaps = await createSnapshot(
+            currentDb,
+            'قبل الاستعادة التلقائية من سحابة تليجرام',
+            loadedScopeKey,
+          );
+          if (active && activeScopeRef.current === loadedScopeKey) {
+            setSnapshots(snaps);
+          }
+        }
+
+        const latestCfg = loadTelegramBackupConfig(loadedScopeKey);
+        if (latestCfg && latestCfg.botToken === tgCfg.botToken) {
+          saveTelegramBackupConfig(
+            {
+              ...latestCfg,
+              lastSyncedChecksum: remote.checksum,
+              lastBackupStatus: 'success',
+              lastBackupError: null,
+            },
+            loadedScopeKey,
+          );
+        }
+
+        const restoredDb: LedgerDatabase = {
+          ...remote.database,
+          settings: { ...remote.database.settings, theme: currentDb.settings.theme },
+        };
+        const saved = await saveLedgerDatabase(restoredDb, loadedScopeKey);
+        if (!active || activeScopeRef.current !== loadedScopeKey) return;
+        const finalDb = { ...restoredDb, lastSavedAt: saved.savedAt };
+        setDatabase(finalDb);
+        databaseRef.current = finalDb;
+        if (activePageRef.current === 'settings' || activePageRef.current === 'security') {
+          void refreshDiagnostics(finalDb, loadedScopeKey);
+        }
+        pushToast(
+          'success',
+          `تمت استعادة أحدث نسخة من سحابة تليجرام تلقائياً (${finalDb.contacts.length} حساب · ${finalDb.transactions.length} عملية).`,
+        );
+      })
+      .catch(() => {
+        // Silent on offline or when no cloud snapshot exists yet
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [isDemoSession, loadedScopeKey, pushToast, refreshDiagnostics]);
+
   // Clean up any pending debounced cloud sync timer on unmount.
   useEffect(() => {
     return () => {
       if (cloudSyncTimerRef.current !== null) {
         window.clearTimeout(cloudSyncTimerRef.current);
+      }
+      if (telegramSyncTimerRef.current !== null) {
+        window.clearTimeout(telegramSyncTimerRef.current);
       }
     };
   }, []);
