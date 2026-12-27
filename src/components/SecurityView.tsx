@@ -52,6 +52,7 @@ import {
   parseBackupFile,
 } from '../lib/pdfBackup';
 import { EmbeddedMemoryCard } from './EmbeddedMemoryCard';
+import { TelegramBackupCard } from './TelegramBackupCard';
 import type { LedgerDatabase, RecoverySnapshot, StorageDiagnostics } from '../types';
 
 export interface MerchantProfileFields {
@@ -893,6 +894,18 @@ export function SecurityView({
             </p>
           )}
         </section>
+      )}
+
+      {/* Telegram Backup & Restore Card */}
+      {database && onImportDatabase && (
+        <TelegramBackupCard
+          database={database}
+          scopeKey={scopeKey}
+          isProtected={config.enabled && ready}
+          onImportDatabase={onImportDatabase}
+          onNotify={onNotify}
+          withGuardIfProtected={withGuardIfProtected}
+        />
       )}
 
       {/* Embedded Built-in App Memory Vault */}

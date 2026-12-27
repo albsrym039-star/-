@@ -59,6 +59,12 @@ import {
   subscribeToCrossTabUpdates,
 } from './lib/storage';
 import {
+  loadTelegramBackupConfig,
+  saveTelegramBackupConfig,
+  shouldRunAutoTelegramBackup,
+  uploadBackupToTelegram,
+} from './lib/telegramBackup';
+import {
   autoRepairDatabase,
   clearHandledErrors,
   installGlobalErrorHandlers,
@@ -324,6 +330,7 @@ export default function App() {
   const activePageRef = useRef<ActivePage>(activePage);
   const prevScopeRef = useRef<string | null>(null);
   const zipRefreshTimerRef = useRef<number | null>(null);
+  const telegramAutoBackupBusyRef = useRef(false);
   const zipIdleHandleRef = useRef<number | null>(null);
   const isGeneratingZipBgRef = useRef(false);
   const toastTimersRef = useRef<Set<number>>(new Set());
@@ -815,6 +822,35 @@ export default function App() {
         }
         scheduleClientsZipRefresh(updated, targetScope);
         scheduleMerchantCloudSync(updated, targetScope);
+        if (!isDemoSessionRef.current && targetScope === activeScopeRef.current) {
+          const tgCfg = loadTelegramBackupConfig(targetScope);
+          if (shouldRunAutoTelegramBackup(tgCfg) && tgCfg && !telegramAutoBackupBusyRef.current) {
+            telegramAutoBackupBusyRef.current = true;
+            void uploadBackupToTelegram(tgCfg, updated, 'json', 'نسخ احتياطي تلقائي')
+              .then((res) => {
+                const latestCfg = loadTelegramBackupConfig(targetScope);
+                if (!latestCfg || latestCfg.botToken !== tgCfg.botToken) return;
+                saveTelegramBackupConfig(
+                  {
+                    ...latestCfg,
+                    lastBackupAt: res.sentAt,
+                    lastBackupFileId: res.fileId ?? latestCfg.lastBackupFileId ?? null,
+                    lastBackupFileName: res.fileName,
+                    lastBackupFormat: 'json',
+                    lastBackupStatus: 'success',
+                    lastBackupError: null,
+                  },
+                  targetScope,
+                );
+              })
+              .catch(() => {
+                // Keep quiet on background auto-backup network hiccups
+              })
+              .finally(() => {
+                telegramAutoBackupBusyRef.current = false;
+              });
+          }
+        }
       } catch (err) {
         recordHandledError('storage', err);
         setHandledErrors(loadHandledErrors());
@@ -2837,6 +2873,7 @@ export default function App() {
           ) : isDeveloperSession ? (
             <SettingsBackupView
               database={database}
+              scopeKey={activeScopeKey}
               diagnostics={diagnostics}
               healthReport={healthReport}
               handledErrors={handledErrors}

@@ -36,12 +36,14 @@ import {
   DEFAULT_REMINDER_TEMPLATE,
 } from '../lib/sampleData';
 import { LifetimeActivationCard } from './LifetimeActivationCard';
+import { TelegramBackupCard } from './TelegramBackupCard';
 import type { AppAuthState, DeveloperSecretPayload } from '../lib/appAuth';
 import type { HandledErrorEvent, SystemHealthReport } from '../lib/systemHealth';
 import { toAsciiDigits } from '../lib/firebase';
 
 interface SettingsBackupViewProps {
   database: LedgerDatabase;
+  scopeKey?: string;
   diagnostics: StorageDiagnostics | null;
   healthReport: SystemHealthReport | null;
   handledErrors: HandledErrorEvent[];
@@ -67,6 +69,7 @@ interface SettingsBackupViewProps {
 
 export function SettingsBackupView({
   database,
+  scopeKey,
   diagnostics,
   healthReport,
   handledErrors,
@@ -771,6 +774,14 @@ export function SettingsBackupView({
           </div>
         )}
       </section>
+
+      {/* Telegram Backup & Restore Card */}
+      <TelegramBackupCard
+        database={database}
+        scopeKey={scopeKey}
+        onImportDatabase={onImportDatabase}
+        onNotify={onNotify}
+      />
 
       {/* Business Settings Form */}
       <form

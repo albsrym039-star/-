@@ -556,10 +556,10 @@ export async function downloadLedgerBackupPdf(
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export function downloadFullJsonBackup(
+export function buildFullJsonBackupBlob(
   database: LedgerDatabase,
   filename = `debt-ledger-full-backup-${todayISO()}.json`,
-): void {
+): { blob: Blob; filename: string } {
   const payload = {
     schema: 'smart-debt-ledger-backup',
     schemaVersion: database.schemaVersion,
@@ -573,10 +573,18 @@ export function downloadFullJsonBackup(
   const blob = new Blob([JSON.stringify(payload, null, 2)], {
     type: 'application/json;charset=utf-8',
   });
+  return { blob, filename };
+}
+
+export function downloadFullJsonBackup(
+  database: LedgerDatabase,
+  filename = `debt-ledger-full-backup-${todayISO()}.json`,
+): void {
+  const { blob, filename: safeName } = buildFullJsonBackupBlob(database, filename);
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
-  link.download = filename;
+  link.download = safeName;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
