@@ -27,7 +27,7 @@ import {
   formatDateTimeArabic,
   formatMoney,
 } from '../lib/format';
-import { downloadLedgerBackupPdf, parseBackupFile } from '../lib/pdfBackup';
+import { downloadFullJsonBackup, downloadLedgerBackupPdf, parseBackupFile } from '../lib/pdfBackup';
 import {
   DEFAULT_DUE_REMINDER_TEMPLATE,
   DEFAULT_NEW_DEBT_ON_YOU_TEMPLATE,
@@ -286,6 +286,19 @@ export function SettingsBackupView({
     );
   };
 
+  const handleExportFullJson = () => {
+    setImportError('');
+    try {
+      downloadFullJsonBackup(database);
+      onNotify(
+        'success',
+        `تم تصدير النسخة الاحتياطية الكاملة (${database.contacts.length} حساب · ${database.transactions.length} عملية).`,
+      );
+    } catch {
+      setImportError('تعذر تصدير ملف النسخة الاحتياطية الكاملة حالياً.');
+    }
+  };
+
   const handleExportPDF = async () => {
     setImportError('');
     setIsExportingPdf(true);
@@ -310,13 +323,13 @@ export function SettingsBackupView({
       const normalized = await parseBackupFile(file);
       if (!normalized) {
         setImportError(
-          'تعذر قراءة الملف. تأكد من اختيار ملف نسخة احتياطية بصيغة PDF تم تصديره من دفتر الديون الذكي.',
+          'تعذر قراءة الملف. تأكد من اختيار ملف نسخة احتياطية بصيغة JSON أو PDF تم تصديره من دفتر الديون الذكي.',
         );
         return;
       }
       setPendingImport(normalized);
     } catch {
-      setImportError('تعذر قراءة ملف النسخة الاحتياطية بصيغة PDF.');
+      setImportError('تعذر قراءة ملف النسخة الاحتياطية.');
     } finally {
       setIsParsingImport(false);
     }
@@ -552,35 +565,44 @@ export function SettingsBackupView({
         <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
+            onClick={handleExportFullJson}
+            className="btn-press inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-gold-500 hover:bg-gold-400 text-navy-950 font-semibold text-sm transition-colors whitespace-nowrap"
+          >
+            <Download className="w-4 h-4" />
+            تصدير نسخة احتياطية كاملة (JSON)
+          </button>
+
+          <button
+            type="button"
             onClick={() => void handleExportPDF()}
             disabled={isExportingPdf}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-gold-500 hover:bg-gold-400 text-navy-950 font-semibold text-sm transition-colors whitespace-nowrap disabled:opacity-60"
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-gold-500/45 bg-gold-500/10 hover:bg-gold-500/20 text-gold-800 dark:text-gold-300 font-semibold text-sm transition-colors whitespace-nowrap disabled:opacity-60"
           >
             {isExportingPdf ? (
               <Loader2 className="w-4 h-4 animate-spin" />
             ) : (
               <Download className="w-4 h-4" />
             )}
-            {isExportingPdf ? 'جارٍ إنشاء PDF...' : 'تنزيل نسخة احتياطية (PDF)'}
+            {isExportingPdf ? 'جارٍ إنشاء PDF...' : 'تصدير نسخة احتياطية (PDF)'}
           </button>
 
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
             disabled={isParsingImport}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-[#e4decf] dark:border-navy-700 bg-white dark:bg-navy-900 hover:bg-[#f7f5ef] dark:hover:bg-navy-800 text-navy-900 dark:text-[#e8e3d5] text-sm font-medium transition-colors whitespace-nowrap disabled:opacity-60"
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-emerald-500/45 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-800 dark:text-emerald-300 text-sm font-semibold transition-colors whitespace-nowrap disabled:opacity-60"
           >
             {isParsingImport ? (
               <Loader2 className="w-4 h-4 animate-spin" />
             ) : (
               <Upload className="w-4 h-4" />
             )}
-            {isParsingImport ? 'جارٍ القراءة...' : 'استيراد نسخة احتياطية (PDF)'}
+            {isParsingImport ? 'جارٍ القراءة...' : 'استعادة نسخة احتياطية (JSON / PDF)'}
           </button>
           <input
             ref={fileInputRef}
             type="file"
-            accept=".pdf,application/pdf,.json,application/json"
+            accept=".json,application/json,.pdf,application/pdf"
             onChange={(e) => void handleFileChange(e)}
             className="hidden"
           />

@@ -2783,6 +2783,8 @@ export default function App() {
             <SecurityView
               config={securityConfig}
               scopeKey={activeScopeKey}
+              database={database}
+              onImportDatabase={handleImportDatabase}
               merchantName={activeMerchant?.name}
               merchantProfile={{
                 businessName: database.settings.businessName,

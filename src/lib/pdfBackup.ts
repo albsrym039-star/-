@@ -556,6 +556,33 @@ export async function downloadLedgerBackupPdf(
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+export function downloadFullJsonBackup(
+  database: LedgerDatabase,
+  filename = `debt-ledger-full-backup-${todayISO()}.json`,
+): void {
+  const payload = {
+    schema: 'smart-debt-ledger-backup',
+    schemaVersion: database.schemaVersion,
+    exportedAt: new Date().toISOString(),
+    lastSavedAt: database.lastSavedAt,
+    initialized: database.initialized,
+    contacts: database.contacts,
+    transactions: database.transactions,
+    settings: database.settings,
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], {
+    type: 'application/json;charset=utf-8',
+  });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 export async function extractDatabaseFromPdf(
   input: ArrayBuffer | Uint8Array | File,
 ): Promise<LedgerDatabase | null> {

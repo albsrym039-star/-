@@ -1,15 +1,19 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { Capacitor } from '@capacitor/core';
 import {
   Briefcase,
   Building2,
   CheckCircle2,
   CreditCard,
+  Database,
+  Download,
   Eye,
   EyeOff,
+  FileText,
   Fingerprint,
   Globe,
   KeyRound,
+  Loader2,
   Lock,
   MessageSquare,
   PencilLine,
@@ -19,6 +23,7 @@ import {
   ShieldCheck,
   Smartphone,
   Trash2,
+  Upload,
   UserX,
 } from 'lucide-react';
 import {
@@ -41,6 +46,12 @@ import {
   savePreferredWhatsAppType,
   type MerchantWhatsAppType,
 } from '../lib/format';
+import {
+  downloadFullJsonBackup,
+  downloadLedgerBackupPdf,
+  parseBackupFile,
+} from '../lib/pdfBackup';
+import type { LedgerDatabase } from '../types';
 
 export interface MerchantProfileFields {
   businessName: string;
@@ -53,6 +64,8 @@ interface SecurityViewProps {
   scopeKey?: string;
   merchantName?: string;
   merchantProfile?: MerchantProfileFields;
+  database?: LedgerDatabase;
+  onImportDatabase?: (imported: LedgerDatabase, mode: 'replace' | 'merge') => void;
   onSaveMerchantProfile?: (
     profile: MerchantProfileFields,
     options?: { silent?: boolean },
@@ -68,6 +81,8 @@ export function SecurityView({
   scopeKey,
   merchantName,
   merchantProfile,
+  database,
+  onImportDatabase,
   onSaveMerchantProfile,
   onUpdateConfig,
   onRequireVerification,
@@ -100,6 +115,12 @@ export function SecurityView({
   const [preferredWhatsApp, setPreferredWhatsApp] = useState<MerchantWhatsAppType>(() =>
     loadPreferredWhatsAppType(scopeKey),
   );
+
+  const backupFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [pendingImport, setPendingImport] = useState<LedgerDatabase | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
+  const [isParsingImport, setIsParsingImport] = useState(false);
 
   useEffect(() => {
     setPreferredWhatsApp(loadPreferredWhatsAppType(scopeKey));
@@ -367,6 +388,68 @@ export function SecurityView({
       });
       clearDraft(profileDraftKey);
       setProfileAutoSaved(true);
+    });
+  };
+
+  const handleExportFullJson = () => {
+    if (!database) return;
+    try {
+      downloadFullJsonBackup(database);
+      onNotify(
+        'success',
+        `تم تصدير نسخة احتياطية كاملة (${database.contacts.length} حساب · ${database.transactions.length} عملية).`,
+      );
+    } catch {
+      onNotify('error', 'تعذر تصدير النسخة الاحتياطية حالياً.');
+    }
+  };
+
+  const handleExportBackupPdf = async () => {
+    if (!database || isExportingPdf) return;
+    setIsExportingPdf(true);
+    try {
+      await downloadLedgerBackupPdf(database);
+      onNotify('success', 'تم تصدير نسخة احتياطية PDF قابلة للاستعادة بنجاح.');
+    } catch {
+      onNotify('error', 'تعذر إنشاء ملف PDF للنسخة الاحتياطية.');
+    } finally {
+      setIsExportingPdf(false);
+    }
+  };
+
+  const handleBackupFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setImportError(null);
+    setPendingImport(null);
+    setIsParsingImport(true);
+    try {
+      const parsed = await parseBackupFile(file);
+      if (!parsed) {
+        setImportError(
+          'الملف المحدد غير صالح أو لا يحتوي على نسخة احتياطية من دفتر الديون الذكي (يدعم ملفات JSON أو PDF المصدرة من التطبيق).',
+        );
+        return;
+      }
+      setPendingImport(parsed);
+    } catch {
+      setImportError('تعذر قراءة ملف النسخة الاحتياطية. يرجى المحاولة بملف آخر.');
+    } finally {
+      setIsParsingImport(false);
+    }
+  };
+
+  const handleConfirmImport = (mode: 'replace' | 'merge') => {
+    if (!pendingImport || !onImportDatabase) return;
+    const actionLabel =
+      mode === 'replace'
+        ? 'استبدال كافة البيانات بالنسخة الاحتياطية'
+        : 'دمج النسخة الاحتياطية مع البيانات الحالية';
+    withGuardIfProtected(actionLabel, () => {
+      onImportDatabase(pendingImport, mode);
+      setPendingImport(null);
+      setImportError(null);
     });
   };
 
@@ -662,6 +745,134 @@ export function SecurityView({
               })}
             </div>
           </div>
+        </section>
+      )}
+
+      {/* Full Backup & Restore Card */}
+      {database && onImportDatabase && (
+        <section className="bg-white dark:bg-navy-900 border border-[#e4decf] dark:border-navy-700/80 rounded-2xl p-6 space-y-5 shadow-sm">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="w-11 h-11 rounded-xl border bg-gold-500/15 border-gold-500/35 text-gold-700 dark:text-gold-300 flex items-center justify-center shrink-0">
+                <Database className="w-5 h-5" />
+              </div>
+              <div>
+                <h2 className="text-base font-bold text-navy-900 dark:text-[#f4f1e8]">
+                  النسخ الاحتياطي واستعادة البيانات
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-[#8ea0b3] mt-0.5 leading-relaxed">
+                  احفظ نسخة احتياطية كاملة من جميع حسابات العملاء والعمليات والإعدادات أو استعدها في أي وقت.
+                </p>
+              </div>
+            </div>
+            <div className="text-xs font-semibold text-slate-600 dark:text-[#a8b6c5] bg-[#faf8f2] dark:bg-navy-950 border border-[#e4decf] dark:border-navy-700 rounded-xl px-3.5 py-2 self-start sm:self-center whitespace-nowrap">
+              {database.contacts.length} حساب · {database.transactions.length} عملية
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={handleExportFullJson}
+              className="btn-press inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold bg-gold-500 hover:bg-gold-400 text-navy-950 transition-colors"
+            >
+              <Download className="w-4 h-4" />
+              <span>تصدير نسخة احتياطية كاملة (JSON)</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleExportBackupPdf()}
+              disabled={isExportingPdf}
+              className="btn-press inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold border border-[#d8d0bd] dark:border-navy-600 bg-[#faf8f2] dark:bg-navy-950 text-navy-900 dark:text-[#f4f1e8] hover:border-gold-500/60 transition-colors disabled:opacity-60"
+            >
+              {isExportingPdf ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <FileText className="w-4 h-4" />
+              )}
+              <span>{isExportingPdf ? 'جارٍ إنشاء PDF...' : 'تصدير PDF'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => backupFileInputRef.current?.click()}
+              disabled={isParsingImport}
+              className="btn-press inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white transition-colors disabled:opacity-60"
+            >
+              {isParsingImport ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Upload className="w-4 h-4" />
+              )}
+              <span>
+                {isParsingImport ? 'جارٍ قراءة الملف...' : 'استعادة نسخة احتياطية (JSON / PDF)'}
+              </span>
+            </button>
+
+            <input
+              ref={backupFileInputRef}
+              type="file"
+              accept=".json,application/json,.pdf,application/pdf"
+              onChange={(e) => void handleBackupFileChange(e)}
+              className="hidden"
+            />
+          </div>
+
+          {importError && (
+            <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3.5 text-xs text-rose-700 dark:text-rose-300 leading-relaxed">
+              {importError}
+            </div>
+          )}
+
+          {pendingImport && (
+            <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-4 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs font-bold text-emerald-800 dark:text-emerald-200">
+                    تمت قراءة النسخة الاحتياطية بنجاح:
+                  </p>
+                  <p className="text-xs text-emerald-700 dark:text-emerald-300 mt-0.5">
+                    تحتوي على <strong>{pendingImport.contacts.length}</strong> حساب و{' '}
+                    <strong>{pendingImport.transactions.length}</strong> عملية. سيتم حفظ نسخة أمان تلقائية من بياناتك الحالية قبل الاستعادة.
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => handleConfirmImport('replace')}
+                  className="btn-press inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-rose-600 hover:bg-rose-500 text-white transition-colors"
+                >
+                  <span>استبدال البيانات بالكامل</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleConfirmImport('merge')}
+                  className="btn-press inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white transition-colors"
+                >
+                  <span>دمج مع البيانات الحالية</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingImport(null);
+                    setImportError(null);
+                  }}
+                  className="btn-press inline-flex items-center justify-center px-3.5 py-2 rounded-xl text-xs font-semibold border border-[#d8d0bd] dark:border-navy-600 bg-white dark:bg-navy-900 text-slate-700 dark:text-[#cbd5e1] hover:bg-slate-100 dark:hover:bg-navy-800 transition-colors"
+                >
+                  إلغاء
+                </button>
+              </div>
+            </div>
+          )}
+
+          {config.enabled && ready && (
+            <p className="text-[11px] text-slate-500 dark:text-[#8ea0b3] flex items-center gap-1.5">
+              <Lock className="w-3.5 h-3.5 text-gold-600 dark:text-gold-400 shrink-0" />
+              <span>بما أن نظام الحماية مفعل، سيُطلب التحقق من هويتك قبل إتمام عملية استعادة البيانات.</span>
+            </p>
+          )}
         </section>
       )}
 
