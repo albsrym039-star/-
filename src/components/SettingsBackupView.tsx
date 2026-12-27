@@ -368,7 +368,7 @@ export function SettingsBackupView({
                 حالة التخزين وحماية البيانات
               </h2>
               <p className="text-xs text-slate-500 dark:text-[#8ea0b3] mt-0.5">
-                حفظ تلقائي مزدوج (IndexedDB + نسخة مرآة محلية) مع مزامنة فورية بين التبويبات
+                ذاكرة مدمجة من 4 طبقات (IndexedDB v2 + نسخة مرآة + OPFS تلقائي + Cache Vault) مع بصمة تحقق ومزامنة بين التبويبات
               </p>
             </div>
           </div>
@@ -484,15 +484,64 @@ export function SettingsBackupView({
             );
           })()}
 
-          {diagnostics?.opfsSupported && (
-            <div className="flex flex-wrap items-center gap-2.5 pt-2 border-t border-slate-200/80 dark:border-navy-700/80">
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/80 dark:border-navy-700/80 text-[11px] text-slate-600 dark:text-[#b4c0ce]">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <span>
+                الطبقات النشطة:{' '}
+                <strong className="text-emerald-700 dark:text-emerald-400">
+                  {diagnostics?.memoryLayersActive ?? 0} / 4
+                </strong>
+              </span>
+              <span>
+                OPFS التلقائي:{' '}
+                <strong
+                  className={
+                    diagnostics?.opfsSynced
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : 'text-slate-500 dark:text-[#8ea0b3]'
+                  }
+                >
+                  {!diagnostics?.opfsSupported
+                    ? 'غير مدعوم'
+                    : diagnostics?.opfsSynced
+                      ? `متطابق (${formatBytes(diagnostics.opfsBytes ?? 0)})`
+                      : 'قيد المزامنة'}
+                </strong>
+              </span>
+              <span>
+                Cache Vault:{' '}
+                <strong
+                  className={
+                    diagnostics?.cacheVaultSynced
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : 'text-slate-500 dark:text-[#8ea0b3]'
+                  }
+                >
+                  {diagnostics?.cacheVaultSupported === false
+                    ? 'غير مدعوم'
+                    : diagnostics?.cacheVaultSynced
+                      ? 'متطابق'
+                      : 'قيد المزامنة'}
+                </strong>
+              </span>
+              {diagnostics?.integrityChecksum && (
+                <span>
+                  بصمة السلامة:{' '}
+                  <strong className="font-mono text-navy-900 dark:text-[#f4f1e8]">
+                    {diagnostics.integrityChecksum}
+                  </strong>
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={onSaveOpfsBackup}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#e4decf] dark:border-navy-700 bg-white dark:bg-navy-900 hover:bg-slate-100 dark:hover:bg-navy-800 text-xs font-medium text-navy-800 dark:text-[#dfd9c8] transition-colors"
               >
                 <HardDrive className="w-3.5 h-3.5 text-gold-700 dark:text-gold-400" />
-                حفظ نسخة سريعة في ملف OPFS الخاص
+                حفظ في الذاكرة المدمجة الآن
               </button>
               <button
                 type="button"
@@ -500,10 +549,10 @@ export function SettingsBackupView({
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#e4decf] dark:border-navy-700 bg-white dark:bg-navy-900 hover:bg-slate-100 dark:hover:bg-navy-800 text-xs font-medium text-navy-800 dark:text-[#dfd9c8] transition-colors"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
-                استعادة من OPFS
+                استعادة من الذاكرة المدمجة
               </button>
             </div>
-          )}
+          </div>
         </div>
 
         {/* Automatic error handler & system health */}

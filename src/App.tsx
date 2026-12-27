@@ -47,11 +47,13 @@ import {
   createEmptyDatabase,
   createSnapshot,
   deleteSnapshot,
+  loadEmbeddedVault,
   loadLedgerDatabase,
   loadOpfsBackup,
   loadSnapshots,
   requestPersistentStorage,
   runStorageDiagnostics,
+  saveEmbeddedVault,
   saveLedgerDatabase,
   saveOpfsBackup,
   subscribeToCrossTabUpdates,
@@ -574,7 +576,7 @@ export default function App() {
         setHandledErrors(loadHandledErrors());
         setLoginTheme(nextData.settings.theme);
         setLoading(false);
-        if (activePageRef.current === 'settings') {
+        if (activePageRef.current === 'settings' || activePageRef.current === 'security') {
           void refreshDiagnostics(nextData, scope);
         }
         if (migratedFromLegacy) {
@@ -612,7 +614,7 @@ export default function App() {
         if (active && activeScopeRef.current === scope) {
           setDatabase(data);
           databaseRef.current = data;
-          if (activePageRef.current === 'settings') {
+          if (activePageRef.current === 'settings' || activePageRef.current === 'security') {
             void refreshDiagnostics(data, scope);
           }
         }
@@ -704,7 +706,11 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (activePage === 'settings' && loadedScopeKey === activeScopeKey && databaseRef.current) {
+    if (
+      (activePage === 'settings' || activePage === 'security') &&
+      loadedScopeKey === activeScopeKey &&
+      databaseRef.current
+    ) {
       void refreshDiagnostics(databaseRef.current, activeScopeKey);
     }
   }, [activePage, activeScopeKey, loadedScopeKey, refreshDiagnostics]);
@@ -804,7 +810,7 @@ export default function App() {
         const updated = { ...next, lastSavedAt: result.savedAt };
         setDatabase(updated);
         databaseRef.current = updated;
-        if (activePageRef.current === 'settings') {
+        if (activePageRef.current === 'settings' || activePageRef.current === 'security') {
           await refreshDiagnostics(updated, targetScope);
         }
         scheduleClientsZipRefresh(updated, targetScope);
@@ -863,7 +869,11 @@ export default function App() {
     let active = true;
     void requestPersistentStorage().then((granted) => {
       if (!active) return;
-      if (granted && activePageRef.current === 'settings' && databaseRef.current) {
+      if (
+        granted &&
+        (activePageRef.current === 'settings' || activePageRef.current === 'security') &&
+        databaseRef.current
+      ) {
         void refreshDiagnostics(databaseRef.current, loadedScopeKey);
       }
     });
@@ -1867,23 +1877,29 @@ export default function App() {
     })();
   };
 
-  const handleSaveOpfsBackup = () => {
+  const handleSaveOpfsBackup = async () => {
     const currentDb = databaseRef.current;
     const scope = activeScopeRef.current;
     if (!currentDb) return;
-    void (async () => {
-      try {
-        const ok = await saveOpfsBackup(currentDb, scope);
-        if (ok) {
-          pushToast('success', 'تم حفظ نسخة احتياطية خاصة داخل ملف OPFS على جهازك.');
-        } else {
-          pushToast('error', 'تعذر الحفظ في ملف OPFS على هذا المتصفح.');
-        }
-      } catch (err) {
-        recordHandledError('storage', err);
-        pushToast('error', 'تعذر الحفظ في ملف OPFS على هذا المتصفح.');
+    try {
+      const res = await saveEmbeddedVault(currentDb, scope);
+      await refreshDiagnostics(currentDb, scope);
+      if (res.opfsSaved || res.cacheSaved) {
+        const layers = [
+          res.opfsSaved ? 'OPFS' : null,
+          res.cacheSaved ? 'Cache Vault' : null,
+        ].filter(Boolean);
+        pushToast(
+          'success',
+          `تم حفظ البيانات في الذاكرة المدمجة (${layers.join(' + ')}) ببصمة سلامة ${res.checksum}.`,
+        );
+      } else {
+        pushToast('error', 'تعذر الحفظ في الذاكرة المدمجة الإضافية على هذا المتصفح.');
       }
-    })();
+    } catch (err) {
+      recordHandledError('storage', err);
+      pushToast('error', 'تعذر الحفظ في الذاكرة المدمجة حالياً.');
+    }
   };
 
   const handleRestoreOpfsBackup = () => {
@@ -1891,16 +1907,18 @@ export default function App() {
     const scope = activeScopeRef.current;
     void (async () => {
       try {
-        const restored = await loadOpfsBackup(scope);
+        const { data: restored, source } = await loadEmbeddedVault(scope);
+        const fallback = restored ?? (await loadOpfsBackup(scope));
         if (activeScopeRef.current !== scope) return;
-        if (!restored) {
-          pushToast('info', 'لا توجد نسخة OPFS محفوظة بعد.');
+        if (!fallback) {
+          pushToast('info', 'لا توجد نسخة محفوظة في الذاكرة المدمجة بعد.');
           return;
         }
+        const sourceLabel = source === 'cache' ? 'خزينة الكاش المدمجة' : 'ملف OPFS الخاص';
         setConfirmState({
           open: true,
-          title: 'استعادة من ملف OPFS الخاص',
-          description: `تم العثور على نسخة محفوظة تحتوي على ${restored.contacts.length} حساب و ${restored.transactions.length} عملية. هل تريد استعادتها؟`,
+          title: 'استعادة من الذاكرة المدمجة',
+          description: `تم العثور على نسخة سليمة في (${sourceLabel}) تحتوي على ${fallback.contacts.length} حساب و ${fallback.transactions.length} عملية. هل تريد استعادتها؟`,
           confirmLabel: 'استعادة الآن',
           variant: 'primary',
           onConfirm: () => {
@@ -1909,28 +1927,28 @@ export default function App() {
               const latestDb = databaseRef.current;
               if (!latestDb || activeScopeRef.current !== scope) return;
               try {
-                const snaps = await createSnapshot(latestDb, 'قبل الاستعادة من OPFS', scope);
+                const snaps = await createSnapshot(latestDb, 'قبل الاستعادة من الذاكرة المدمجة', scope);
                 if (activeScopeRef.current !== scope) return;
                 setSnapshots(snaps);
                 await persistDatabase(
                   {
-                    ...restored,
-                    settings: { ...restored.settings, theme: latestDb.settings.theme },
+                    ...fallback,
+                    settings: { ...fallback.settings, theme: latestDb.settings.theme },
                   },
                   scope,
                 );
                 setSelectedContactId(null);
-                pushToast('success', 'تمت الاستعادة من ملف OPFS بنجاح.');
+                pushToast('success', 'تمت الاستعادة من الذاكرة المدمجة بنجاح.');
               } catch (err) {
                 recordHandledError('storage', err);
-                pushToast('error', 'تعذرت الاستعادة من ملف OPFS حالياً.');
+                pushToast('error', 'تعذرت الاستعادة من الذاكرة المدمجة حالياً.');
               }
             })();
           },
         });
       } catch (err) {
         recordHandledError('storage', err);
-        pushToast('error', 'تعذر قراءة ملف OPFS على هذا المتصفح.');
+        pushToast('error', 'تعذر قراءة الذاكرة المدمجة على هذا المتصفح.');
       }
     })();
   };
@@ -2784,7 +2802,16 @@ export default function App() {
               config={securityConfig}
               scopeKey={activeScopeKey}
               database={database}
+              diagnostics={diagnostics}
+              snapshots={snapshots}
               onImportDatabase={handleImportDatabase}
+              onSyncEmbeddedVault={handleSaveOpfsBackup}
+              onRestoreEmbeddedVault={handleRestoreOpfsBackup}
+              onRunIntegrityCheck={handleRunIntegrityCheck}
+              onRequestPersistentStorage={handleRequestPersistentStorage}
+              onCreateSnapshot={handleCreateSnapshot}
+              onRestoreSnapshot={handleRestoreSnapshot}
+              onDeleteSnapshot={handleDeleteSnapshot}
               merchantName={activeMerchant?.name}
               merchantProfile={{
                 businessName: database.settings.businessName,

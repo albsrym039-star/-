@@ -113,6 +113,13 @@ export interface StorageDiagnostics {
   targetCapBytes: number;
   persisted: boolean;
   opfsSupported: boolean;
+  opfsSynced?: boolean;
+  opfsBytes?: number;
+  opfsLastSavedAt?: string | null;
+  cacheVaultSupported?: boolean;
+  cacheVaultSynced?: boolean;
+  integrityChecksum?: string | null;
+  memoryLayersActive?: number;
   lastSavedAt: string | null;
   contactsCount: number;
   transactionsCount: number;

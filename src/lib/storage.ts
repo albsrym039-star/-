@@ -12,6 +12,17 @@ import {
   DEFAULT_SETTINGS,
   LEGACY_DEFAULT_BUSINESS_NAME,
 } from './sampleData';
+import {
+  cancelScheduledEmbeddedVaultSync,
+  computeLedgerChecksum,
+  getEmbeddedVaultStatus,
+  isOpfsVaultSupported,
+  loadEmbeddedVaultLayers,
+  loadOpfsVaultLayer,
+  saveEmbeddedVaultLayers,
+  scheduleEmbeddedVaultSync,
+  type EmbeddedVaultWriteResult,
+} from './embeddedVault';
 
 const LEGACY_DB_NAME = 'smart_debt_ledger_db';
 const DB_VERSION = 2; // Upgraded to normalized multi-store schema for large-scale capacity
@@ -591,52 +602,51 @@ function lsPutSnapshotsByKey(snapshotsKey: string, snapshots: RecoverySnapshot[]
 }
 
 export function isOpfsSupported(): boolean {
-  return (
-    typeof navigator !== 'undefined' &&
-    'storage' in navigator &&
-    typeof navigator.storage.getDirectory === 'function'
-  );
-}
-
-async function saveOpfsBackupByFilename(
-  filename: string,
-  data: LedgerDatabase,
-): Promise<boolean> {
-  if (!isOpfsSupported()) return false;
-  try {
-    const root = await navigator.storage.getDirectory();
-    const fileHandle = await root.getFileHandle(filename, { create: true });
-    const writable = await fileHandle.createWritable();
-    await writable.write(JSON.stringify(data));
-    await writable.close();
-    return true;
-  } catch {
-    return false;
-  }
+  return isOpfsVaultSupported();
 }
 
 async function loadOpfsBackupByFilename(filename: string): Promise<LedgerDatabase | null> {
-  if (!isOpfsSupported()) return null;
-  try {
-    const root = await navigator.storage.getDirectory();
-    const fileHandle = await root.getFileHandle(filename, { create: false });
-    const file = await fileHandle.getFile();
-    const text = await file.text();
-    return validateAndNormalizeDatabase(JSON.parse(text));
-  } catch {
-    return null;
-  }
+  return loadOpfsVaultLayer(filename, validateAndNormalizeDatabase);
 }
 
 export async function saveOpfsBackup(
   data: LedgerDatabase,
   scopeKey?: string | null,
 ): Promise<boolean> {
-  return saveOpfsBackupByFilename(getScopedOpfsFilename(scopeKey), data);
+  const safeScope = normalizeStorageScope(scopeKey);
+  cancelScheduledEmbeddedVaultSync(safeScope);
+  const res = await saveEmbeddedVaultLayers(data, safeScope, getScopedOpfsFilename(safeScope));
+  return res.opfsSaved || res.cacheSaved;
+}
+
+export async function saveEmbeddedVault(
+  data: LedgerDatabase,
+  scopeKey?: string | null,
+): Promise<EmbeddedVaultWriteResult> {
+  const safeScope = normalizeStorageScope(scopeKey);
+  cancelScheduledEmbeddedVaultSync(safeScope);
+  return saveEmbeddedVaultLayers(data, safeScope, getScopedOpfsFilename(safeScope));
 }
 
 export async function loadOpfsBackup(scopeKey?: string | null): Promise<LedgerDatabase | null> {
-  return loadOpfsBackupByFilename(getScopedOpfsFilename(scopeKey));
+  const safeScope = normalizeStorageScope(scopeKey);
+  const { data } = await loadEmbeddedVaultLayers(
+    safeScope,
+    getScopedOpfsFilename(safeScope),
+    validateAndNormalizeDatabase,
+  );
+  return data;
+}
+
+export async function loadEmbeddedVault(
+  scopeKey?: string | null,
+): Promise<{ data: LedgerDatabase | null; source: 'opfs' | 'cache' | null }> {
+  const safeScope = normalizeStorageScope(scopeKey);
+  return loadEmbeddedVaultLayers(
+    safeScope,
+    getScopedOpfsFilename(safeScope),
+    validateAndNormalizeDatabase,
+  );
 }
 
 export async function getStoragePersistenceStatus(): Promise<boolean> {
@@ -860,6 +870,7 @@ export async function loadLedgerDatabase(
 
   if (idbData) {
     lsPutMainByKey(mirrorKey, idbData);
+    scheduleEmbeddedVaultSync(idbData, safeScope, opfsFilename, 1500);
     return {
       data: idbData,
       engine: 'indexeddb',
@@ -870,6 +881,7 @@ export async function loadLedgerDatabase(
 
   if (lsData) {
     const idbOk = await idbPutNormalizedByName(dbName, lsData);
+    scheduleEmbeddedVaultSync(lsData, safeScope, opfsFilename, 1200);
     return {
       data: lsData,
       engine: idbOk ? 'indexeddb' : 'localstorage',
@@ -878,13 +890,17 @@ export async function loadLedgerDatabase(
     };
   }
 
-  // Fallback recovery from scoped OPFS private file if both IndexedDB and localStorage were cleared
-  const opfsData = await loadOpfsBackupByFilename(opfsFilename);
-  if (opfsData) {
-    const idbOk = await idbPutNormalizedByName(dbName, opfsData);
-    lsPutMainByKey(mirrorKey, opfsData);
+  // Fallback recovery from embedded vault (OPFS private file or Cache Storage vault)
+  const { data: vaultData } = await loadEmbeddedVaultLayers(
+    safeScope,
+    opfsFilename,
+    validateAndNormalizeDatabase,
+  );
+  if (vaultData) {
+    const idbOk = await idbPutNormalizedByName(dbName, vaultData);
+    lsPutMainByKey(mirrorKey, vaultData);
     return {
-      data: opfsData,
+      data: vaultData,
       engine: idbOk ? 'indexeddb' : 'localstorage',
       recoveredFromMirror: true,
       migratedFromLegacy: false,
@@ -947,6 +963,7 @@ export async function saveLedgerDatabase(
     idbPutNormalizedByName(dbName, payload),
     Promise.resolve(lsPutMainByKey(mirrorKey, payload)),
   ]);
+  scheduleEmbeddedVaultSync(payload, safeScope, getScopedOpfsFilename(safeScope), 400);
   broadcastUpdate(savedAt, safeScope);
 
   return {
@@ -1014,17 +1031,20 @@ export async function runStorageDiagnostics(
   const dbName = getScopedDbName(safeScope);
   const mirrorKey = getScopedMirrorKey(safeScope);
 
-  const [{ data: idbData }, snapshots, estimate, persisted] = await Promise.all([
+  const opfsFilename = getScopedOpfsFilename(safeScope);
+  const [{ data: idbData }, snapshots, estimate, persisted, vaultStatus] = await Promise.all([
     idbGetNormalizedByName(dbName),
     loadSnapshots(safeScope),
     getBrowserStorageEstimate(),
     getStoragePersistenceStatus(),
+    getEmbeddedVaultStatus(safeScope, opfsFilename, validateAndNormalizeDatabase),
   ]);
   const lsData = lsGetMainByKey(mirrorKey);
 
   const serialized = JSON.stringify(data);
   const bytesUsed = new Blob([serialized]).size;
   const mirrorSkippedDueToSize = bytesUsed > LS_SAFE_LIMIT_BYTES;
+  const currentChecksum = computeLedgerChecksum(data);
 
   const contactIds = new Set(data.contacts.map((c) => c.id));
   let orphanTransactions = 0;
@@ -1042,6 +1062,21 @@ export async function runStorageDiagnostics(
       idbData?.contacts.length === lsData?.contacts.length &&
       idbData?.transactions.length === lsData?.transactions.length;
 
+  const opfsSynced =
+    vaultStatus.opfs.exists &&
+    vaultStatus.opfs.valid &&
+    vaultStatus.opfs.checksum === currentChecksum;
+  const cacheVaultSynced =
+    vaultStatus.cache.exists &&
+    vaultStatus.cache.valid &&
+    vaultStatus.cache.checksum === currentChecksum;
+
+  const memoryLayersActive =
+    (idbData ? 1 : 0) +
+    (lsData && !mirrorSkippedDueToSize ? 1 : 0) +
+    (vaultStatus.opfs.exists && vaultStatus.opfs.valid ? 1 : 0) +
+    (vaultStatus.cache.exists && vaultStatus.cache.valid ? 1 : 0);
+
   return {
     primaryEngine: idbData ? 'indexeddb' : 'localstorage',
     schemaVersion: DB_VERSION,
@@ -1053,7 +1088,14 @@ export async function runStorageDiagnostics(
     browserQuotaBytes: estimate.quota,
     targetCapBytes: TARGET_CAPACITY_BYTES,
     persisted,
-    opfsSupported: isOpfsSupported(),
+    opfsSupported: vaultStatus.opfsSupported,
+    opfsSynced,
+    opfsBytes: vaultStatus.opfs.bytes,
+    opfsLastSavedAt: vaultStatus.opfs.savedAt,
+    cacheVaultSupported: vaultStatus.cacheSupported,
+    cacheVaultSynced,
+    integrityChecksum: currentChecksum,
+    memoryLayersActive,
     lastSavedAt: data.lastSavedAt || null,
     contactsCount: data.contacts.length,
     transactionsCount: data.transactions.length,

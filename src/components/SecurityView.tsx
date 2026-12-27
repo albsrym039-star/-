@@ -51,7 +51,8 @@ import {
   downloadLedgerBackupPdf,
   parseBackupFile,
 } from '../lib/pdfBackup';
-import type { LedgerDatabase } from '../types';
+import { EmbeddedMemoryCard } from './EmbeddedMemoryCard';
+import type { LedgerDatabase, RecoverySnapshot, StorageDiagnostics } from '../types';
 
 export interface MerchantProfileFields {
   businessName: string;
@@ -65,7 +66,16 @@ interface SecurityViewProps {
   merchantName?: string;
   merchantProfile?: MerchantProfileFields;
   database?: LedgerDatabase;
+  diagnostics?: StorageDiagnostics | null;
+  snapshots?: RecoverySnapshot[];
   onImportDatabase?: (imported: LedgerDatabase, mode: 'replace' | 'merge') => void;
+  onSyncEmbeddedVault?: () => Promise<void> | void;
+  onRestoreEmbeddedVault?: () => void;
+  onRunIntegrityCheck?: () => void;
+  onRequestPersistentStorage?: () => void;
+  onCreateSnapshot?: (reason: string) => void;
+  onRestoreSnapshot?: (snap: RecoverySnapshot) => void;
+  onDeleteSnapshot?: (id: string) => void;
   onSaveMerchantProfile?: (
     profile: MerchantProfileFields,
     options?: { silent?: boolean },
@@ -82,7 +92,16 @@ export function SecurityView({
   merchantName,
   merchantProfile,
   database,
+  diagnostics = null,
+  snapshots = [],
   onImportDatabase,
+  onSyncEmbeddedVault,
+  onRestoreEmbeddedVault,
+  onRunIntegrityCheck,
+  onRequestPersistentStorage,
+  onCreateSnapshot,
+  onRestoreSnapshot,
+  onDeleteSnapshot,
   onSaveMerchantProfile,
   onUpdateConfig,
   onRequireVerification,
@@ -875,6 +894,31 @@ export function SecurityView({
           )}
         </section>
       )}
+
+      {/* Embedded Built-in App Memory Vault */}
+      {database &&
+        onSyncEmbeddedVault &&
+        onRestoreEmbeddedVault &&
+        onRunIntegrityCheck &&
+        onRequestPersistentStorage &&
+        onCreateSnapshot &&
+        onRestoreSnapshot &&
+        onDeleteSnapshot && (
+          <EmbeddedMemoryCard
+            database={database}
+            diagnostics={diagnostics}
+            snapshots={snapshots}
+            isProtected={config.enabled && ready}
+            onSyncVault={onSyncEmbeddedVault}
+            onRestoreVault={onRestoreEmbeddedVault}
+            onRunIntegrityCheck={onRunIntegrityCheck}
+            onRequestPersistentStorage={onRequestPersistentStorage}
+            onCreateSnapshot={onCreateSnapshot}
+            onRestoreSnapshot={onRestoreSnapshot}
+            onDeleteSnapshot={onDeleteSnapshot}
+            withGuardIfProtected={withGuardIfProtected}
+          />
+        )}
 
       {/* Master Protection Card */}
       <section className="bg-white dark:bg-navy-900 border border-gold-500/35 dark:border-gold-500/30 rounded-2xl p-6 space-y-5 shadow-sm">
