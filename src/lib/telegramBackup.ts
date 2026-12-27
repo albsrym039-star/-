@@ -1,6 +1,7 @@
 import { Capacitor } from '@capacitor/core';
 import type { LedgerDatabase } from '../types';
 import { computeLedgerChecksum } from './embeddedVault';
+import { toAsciiDigits } from './firebase';
 import { formatDateTimeArabic, todayISO } from './format';
 import {
   buildFullJsonBackupBlob,
@@ -40,6 +41,10 @@ export interface TelegramBackupConfig {
   lastSyncedChecksum?: string | null;
   lastPinnedMessageId?: number | null;
   syncCount?: number;
+  /** Optional phone verification for Telegram Cloud Sync */
+  phoneNumber?: string | null;
+  phoneVerified?: boolean;
+  phoneVerifiedAt?: string | null;
 }
 
 export interface TelegramDiscoveredChat {
@@ -184,6 +189,9 @@ export function loadTelegramBackupConfig(scopeKey?: string | null): TelegramBack
       lastPinnedMessageId:
         typeof parsed.lastPinnedMessageId === 'number' ? parsed.lastPinnedMessageId : null,
       syncCount: typeof parsed.syncCount === 'number' && parsed.syncCount >= 0 ? parsed.syncCount : 0,
+      phoneNumber: typeof parsed.phoneNumber === 'string' ? parsed.phoneNumber : null,
+      phoneVerified: Boolean(parsed.phoneVerified),
+      phoneVerifiedAt: typeof parsed.phoneVerifiedAt === 'string' ? parsed.phoneVerifiedAt : null,
     };
   } catch {
     return null;
@@ -321,6 +329,11 @@ interface TelegramMessage {
     last_name?: string;
   };
   document?: TelegramDocument;
+  contact?: {
+    phone_number?: string;
+    first_name?: string;
+    user_id?: number;
+  };
 }
 
 interface TelegramUpdateItem {
@@ -380,6 +393,119 @@ export async function sendTelegramTestMessage(
     `النشاط: ${businessName || 'دفتر الديون الذكي'}`,
     `الوقت: ${formatDateTimeArabic(new Date().toISOString())}`,
     'سيتم تثبيت أحدث نسخة احتياطية هنا تلقائياً لتتمكن من استعادتها على أي جهاز وفي أي وقت.',
+  ].join('\n');
+
+  await fetchTelegramApi(botToken, 'sendMessage', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      chat_id: cleanChatId,
+      text,
+    }),
+  });
+}
+
+export function normalizeTelegramPhone(phone: string): string {
+  const digits = toAsciiDigits(phone).replace(/[^\d]/g, '');
+  return digits;
+}
+
+export function isValidTelegramPhone(phone: string): boolean {
+  const digits = normalizeTelegramPhone(phone);
+  return digits.length >= 8 && digits.length <= 15;
+}
+
+function phonesMatch(a: string, b: string): boolean {
+  const da = normalizeTelegramPhone(a);
+  const db = normalizeTelegramPhone(b);
+  if (!da || !db) return false;
+  if (da === db) return true;
+  const tailLen = Math.min(9, da.length, db.length);
+  return tailLen >= 8 && da.slice(-tailLen) === db.slice(-tailLen);
+}
+
+/**
+ * Generates a cryptographically random 6-digit activation code.
+ */
+export function generateTelegramOtpCode(): string {
+  const arr = new Uint32Array(1);
+  crypto.getRandomValues(arr);
+  const code = 100000 + (arr[0] % 900000);
+  return String(code);
+}
+
+/**
+ * Computes SHA-256 hex digest of `${salt}:${code}` so plaintext OTPs are never stored.
+ */
+export async function hashTelegramOtpCode(code: string, salt: string): Promise<string> {
+  const bytes = new TextEncoder().encode(`${salt}:${toAsciiDigits(code).trim()}`);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+export async function discoverTelegramChatByPhone(
+  botToken: string,
+  phoneNumber: string,
+): Promise<string | null> {
+  const updates = await fetchTelegramApi<TelegramUpdateItem[]>(
+    botToken,
+    'getUpdates?limit=50',
+  );
+
+  // 1) Prefer exact shared-contact match from Telegram
+  for (let i = updates.length - 1; i >= 0; i -= 1) {
+    const msg = updates[i].message;
+    if (msg?.contact?.phone_number && msg.chat?.id !== undefined) {
+      if (phonesMatch(msg.contact.phone_number, phoneNumber)) {
+        return String(msg.chat.id);
+      }
+    }
+  }
+
+  // 2) Fallback: most recent private chat with the bot
+  const privateIds = new Set<string>();
+  let latestPrivate: string | null = null;
+  for (let i = updates.length - 1; i >= 0; i -= 1) {
+    const chat = updates[i].message?.chat;
+    if (chat?.type === 'private' && typeof chat.id === 'number') {
+      const id = String(chat.id);
+      privateIds.add(id);
+      if (!latestPrivate) latestPrivate = id;
+    }
+  }
+  return privateIds.size === 1 ? latestPrivate : null;
+}
+
+/**
+ * Sends a 6-digit activation code notification inside Telegram from Smart Debt Ledger.
+ */
+export async function sendTelegramActivationCode(
+  botToken: string,
+  chatId: string,
+  code: string,
+  phoneNumber: string,
+  businessName: string,
+): Promise<void> {
+  const cleanChatId = chatId.trim();
+  if (!isValidTelegramChatId(cleanChatId)) {
+    throw new Error('صيغة معرّف المحادثة (Chat ID) غير صحيحة.');
+  }
+  const cleanCode = toAsciiDigits(code).replace(/[^\d]/g, '').slice(0, 6);
+  const cleanPhone = toAsciiDigits(phoneNumber).trim();
+  const text = [
+    '🔔 تطبيق دفتر الديون الذكي',
+    'إشعار تفعيل المزامنة السحابية عبر التليجرام',
+    '',
+    'كود التفعيل الخاص بك:',
+    `🔐 ${cleanCode}`,
+    '',
+    `رقم الهاتف: ${cleanPhone}`,
+    `النشاط: ${businessName || 'دفتر الديون الذكي'}`,
+    `الوقت: ${formatDateTimeArabic(new Date().toISOString())}`,
+    '',
+    '⚠️ هذا الكود صالح لمدة 5 دقائق فقط — لا تشاركه مع أحد.',
   ].join('\n');
 
   await fetchTelegramApi(botToken, 'sendMessage', {

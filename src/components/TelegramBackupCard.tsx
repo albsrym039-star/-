@@ -14,6 +14,7 @@ import {
   KeyRound,
   Loader2,
   Lock,
+  Phone,
   RefreshCw,
   Search,
   Send,
@@ -22,18 +23,24 @@ import {
   Unlink,
 } from 'lucide-react';
 import type { LedgerDatabase } from '../types';
+import { toAsciiDigits } from '../lib/firebase';
 import { formatDateTimeArabic } from '../lib/format';
 import {
   clearTelegramBackupConfig,
+  discoverTelegramChatByPhone,
   discoverTelegramChats,
   encodeTelegramPairingCode,
   fetchLatestBackupFromTelegram,
+  generateTelegramOtpCode,
+  hashTelegramOtpCode,
   isValidTelegramBotToken,
   isValidTelegramChatId,
+  isValidTelegramPhone,
   loadTelegramBackupConfig,
   openTelegramAppDirect,
   parseTelegramPairingCode,
   saveTelegramBackupConfig,
+  sendTelegramActivationCode,
   sendTelegramTestMessage,
   shareBackupToTelegramQuick,
   subscribeToTelegramConfigChanges,
@@ -97,6 +104,10 @@ export function TelegramBackupCard({
   const [pendingBotUsername, setPendingBotUsername] = useState<string | null>(null);
   const [pollingChat, setPollingChat] = useState(false);
   const pollCancelRef = useRef(false);
+  const [autoWizardStage, setAutoWizardStage] = useState<
+    'idle' | 'waiting_token' | 'verifying_token' | 'waiting_start' | 'syncing' | 'done'
+  >('idle');
+  const autoWizardProcessingRef = useRef(false);
 
   const [pairingInputOpen, setPairingInputOpen] = useState(false);
   const [pairingInput, setPairingInput] = useState('');
@@ -109,6 +120,8 @@ export function TelegramBackupCard({
     | null
     | 'discover'
     | 'connect'
+    | 'send_otp'
+    | 'verify_otp'
     | 'send_json'
     | 'send_pdf'
     | 'restore'
@@ -117,6 +130,27 @@ export function TelegramBackupCard({
   >(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [pendingRestore, setPendingRestore] = useState<TelegramRestoreResult | null>(null);
+
+  // Phone + 6-digit Activation Code verification state (hashed in memory, never stored plaintext)
+  const [phoneInput, setPhoneInput] = useState(
+    () =>
+      loadTelegramBackupConfig(scopeKey)?.phoneNumber ||
+      database.settings.businessPhone ||
+      '',
+  );
+  const [otpInput, setOtpInput] = useState('');
+  const [otpCooldown, setOtpCooldown] = useState(0);
+  const [otpSentInfo, setOtpSentInfo] = useState<string | null>(null);
+  const [otpChallenge, setOtpChallenge] = useState<{
+    salt: string;
+    hash: string;
+    expiresAt: number;
+    attempts: number;
+    phone: string;
+    botToken: string;
+    chatId: string;
+    botUsername?: string;
+  } | null>(null);
 
   const suggestedBot = useMemo(
     () => suggestTelegramBotIdentity(database.settings.businessName, scopeKey),
@@ -143,11 +177,21 @@ export function TelegramBackupCard({
     setConfirmDisconnect(false);
     setErrorMsg(null);
     setPendingRestore(null);
+    setOtpInput('');
+    setOtpSentInfo(null);
+    setOtpChallenge(null);
+    setPhoneInput(loaded?.phoneNumber || database.settings.businessPhone || '');
     pollCancelRef.current = true;
     setPollingChat(false);
 
     return subscribeToTelegramConfigChanges(syncLocal, scopeKey);
-  }, [scopeKey]);
+  }, [scopeKey, database.settings.businessPhone]);
+
+  useEffect(() => {
+    if (otpCooldown <= 0) return;
+    const id = window.setTimeout(() => setOtpCooldown((c) => Math.max(0, c - 1)), 1000);
+    return () => window.clearTimeout(id);
+  }, [otpCooldown]);
 
   useEffect(() => {
     return () => {
@@ -176,15 +220,327 @@ export function TelegramBackupCard({
     }
   };
 
-  const handleOpenCreateBot = () => {
+  const dispatchOtpToTelegramChat = async (
+    activeToken: string,
+    targetChatId: string,
+    cleanPhone: string,
+    botUsername?: string,
+  ) => {
+    const code = generateTelegramOtpCode();
+    const saltBytes = new Uint8Array(8);
+    crypto.getRandomValues(saltBytes);
+    const salt = Array.from(saltBytes)
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+    const hash = await hashTelegramOtpCode(code, salt);
+
+    await sendTelegramActivationCode(
+      activeToken,
+      targetChatId,
+      code,
+      cleanPhone,
+      database.settings.businessName,
+    );
+
+    setOtpChallenge({
+      salt,
+      hash,
+      expiresAt: Date.now() + 5 * 60 * 1000,
+      attempts: 0,
+      phone: cleanPhone,
+      botToken: activeToken,
+      chatId: targetChatId,
+      botUsername,
+    });
+    setChatId(targetChatId);
+    setOtpInput('');
+    setOtpCooldown(30);
+    setOtpSentInfo(
+      `تم إرسال إشعار كود التفعيل من تطبيق دفتر الديون الذكي داخل تليجرام (${cleanPhone}). الكود صالح لمدة 5 دقائق.`,
+    );
+    onNotify('success', 'تم إرسال كود التفعيل داخل تطبيق تليجرام بنجاح.');
+  };
+
+  const handleSendActivationCode = async () => {
+    if (busyAction || otpCooldown > 0) return;
+    const cleanPhone = toAsciiDigits(phoneInput).trim();
+    if (!isValidTelegramPhone(cleanPhone)) {
+      setErrorMsg('يرجى إدخال رقم هاتف صحيح أولاً (مثال: +9647701234567).');
+      return;
+    }
+
+    const activeToken = (savedConfig?.botToken || botToken).trim();
+    if (!isValidTelegramBotToken(activeToken)) {
+      setShowSetupForm(true);
+      setShowCreateGuide(true);
+      setErrorMsg(
+        'لإيصال رسالة كود التفعيل داخل تليجرام، يرجى أولاً الضغط على «إنشاء بوت داخل تليجرام» ولصق رمز البوت (Token) مرة واحدة.',
+      );
+      return;
+    }
+
+    setErrorMsg(null);
+    setOtpSentInfo(null);
+    setBusyAction('send_otp');
+    try {
+      const botInfo = await verifyTelegramBot(activeToken);
+      const username = botInfo.username || savedConfig?.botUsername || undefined;
+      let targetChatId = (savedConfig?.chatId || chatId).trim();
+
+      if (!targetChatId || !isValidTelegramChatId(targetChatId)) {
+        const matched = await discoverTelegramChatByPhone(activeToken, cleanPhone);
+        if (matched) {
+          targetChatId = matched;
+        }
+      }
+
+      if (!targetChatId) {
+        setBusyAction(null);
+        if (username) {
+          setPendingBotUsername(username);
+          openTelegramAppDirect(username, 'verify');
+          onNotify(
+            'info',
+            `تم فتح البوت @${username} في تليجرام — اضغط «ابدأ / Start» وسنرسل لك كود التفعيل تلقائياً.`,
+          );
+          pollCancelRef.current = false;
+          setPollingChat(true);
+          const deadline = Date.now() + 45000;
+          try {
+            while (!pollCancelRef.current && Date.now() < deadline) {
+              await new Promise((r) => window.setTimeout(r, 2500));
+              if (pollCancelRef.current) return;
+              try {
+                const found = await discoverTelegramChatByPhone(activeToken, cleanPhone);
+                if (found && !pollCancelRef.current) {
+                  await dispatchOtpToTelegramChat(activeToken, found, cleanPhone, username);
+                  return;
+                }
+              } catch {
+                // continue polling
+              }
+            }
+            if (!pollCancelRef.current) {
+              setErrorMsg(
+                'لم يصل الضغط على «ابدأ / Start» في تليجرام بعد. اضغط على البوت ثم أعد الضغط على «إرسال كود التفعيل».',
+              );
+            }
+          } finally {
+            setPollingChat(false);
+          }
+          return;
+        }
+        setErrorMsg('تعذر تحديد حساب تليجرام المرتبط بالبوت. افتح البوت واضغط Start ثم أعد المحاولة.');
+        return;
+      }
+
+      await dispatchOtpToTelegramChat(activeToken, targetChatId, cleanPhone, username);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'تعذر إرسال كود التفعيل إلى تليجرام حالياً.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleVerifyActivationCode = async () => {
+    if (busyAction || !otpChallenge) return;
+    const cleanCode = toAsciiDigits(otpInput).replace(/[^\d]/g, '').trim();
+    if (cleanCode.length !== 6) {
+      setErrorMsg('يرجى إدخال كود التفعيل المكون من 6 أرقام كاملاً.');
+      return;
+    }
+    if (Date.now() > otpChallenge.expiresAt) {
+      setOtpChallenge(null);
+      setOtpSentInfo(null);
+      setErrorMsg('انتهت صلاحية كود التفعيل (5 دقائق). اضغط «إرسال كود التفعيل» للحصول على كود جديد.');
+      return;
+    }
+    if (otpChallenge.attempts >= 5) {
+      setOtpChallenge(null);
+      setOtpSentInfo(null);
+      setErrorMsg('تم تجاوز عدد المحاولات المسموح بها. يرجى طلب كود تفعيل جديد.');
+      return;
+    }
+
+    setErrorMsg(null);
+    setBusyAction('verify_otp');
+    try {
+      const candidateHash = await hashTelegramOtpCode(cleanCode, otpChallenge.salt);
+      if (candidateHash !== otpChallenge.hash) {
+        const nextAttempts = otpChallenge.attempts + 1;
+        setOtpChallenge({ ...otpChallenge, attempts: nextAttempts });
+        setErrorMsg(
+          `كود التفعيل غير صحيح. تبقّى لديك ${Math.max(0, 5 - nextAttempts)} محاولات.`,
+        );
+        return;
+      }
+
+      // OTP Verified -> enable Telegram Cloud Sync + Auto-Restore + first pinned backup
+      await sendTelegramTestMessage(
+        otpChallenge.botToken,
+        otpChallenge.chatId,
+        database.settings.businessName,
+      );
+      const firstUpload = await uploadBackupToTelegram(
+        { botToken: otpChallenge.botToken, chatId: otpChallenge.chatId },
+        database,
+        'json',
+        'تفعيل المزامنة السحابية برقم الهاتف',
+        { pinAsLatest: true, silent: true },
+      );
+
+      const next: TelegramBackupConfig = {
+        botToken: otpChallenge.botToken,
+        chatId: otpChallenge.chatId,
+        botUsername: otpChallenge.botUsername ?? savedConfig?.botUsername,
+        cloudSyncEnabled: true,
+        autoRestoreOnStart: true,
+        autoBackupEnabled: true,
+        autoBackupIntervalMinutes: savedConfig?.autoBackupIntervalMinutes ?? 60,
+        lastBackupAt: firstUpload.sentAt,
+        lastBackupFileId: firstUpload.fileId,
+        lastBackupFileName: firstUpload.fileName,
+        lastBackupFormat: 'json',
+        lastBackupStatus: 'success',
+        lastBackupError: null,
+        lastSyncedChecksum: firstUpload.checksum,
+        lastPinnedMessageId: firstUpload.pinned ? firstUpload.messageId : null,
+        syncCount: (savedConfig?.syncCount ?? 0) + 1,
+        phoneNumber: otpChallenge.phone,
+        phoneVerified: true,
+        phoneVerifiedAt: new Date().toISOString(),
+      };
+      saveTelegramBackupConfig(next, scopeKey);
+      setSavedConfig(next);
+      setOtpChallenge(null);
+      setOtpInput('');
+      setOtpSentInfo(null);
+      setShowSetupForm(false);
+      setShowCreateGuide(false);
+      setPendingBotUsername(null);
+      onNotify(
+        'success',
+        'تم التحقق من الكود وتفعيل المزامنة السحابية عبر التليجرام بنجاح!',
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'تعذر إتمام التفعيل حالياً.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const extractBotTokenFromText = (raw: string): string | null => {
+    const match = /\b(\d{6,15}:[A-Za-z0-9_-]{25,80})\b/.exec(raw);
+    return match && isValidTelegramBotToken(match[1]) ? match[1] : null;
+  };
+
+  const runAutomatedLinkAndSync = async (detectedToken: string) => {
+    if (autoWizardProcessingRef.current) return;
+    autoWizardProcessingRef.current = true;
+    setErrorMsg(null);
+    setBotToken(detectedToken);
+    setAutoWizardStage('verifying_token');
+    try {
+      const botInfo = await verifyTelegramBot(detectedToken);
+      const username = botInfo.username || '';
+      if (username) setPendingBotUsername(username);
+
+      const cleanPhone = toAsciiDigits(phoneInput).trim();
+      const matchedByPhone =
+        isValidTelegramPhone(cleanPhone)
+          ? await discoverTelegramChatByPhone(detectedToken, cleanPhone)
+          : null;
+      const existingChats = matchedByPhone ? [] : await discoverTelegramChats(detectedToken);
+      const targetChatId = matchedByPhone ?? existingChats[0]?.id ?? '';
+
+      if (targetChatId) {
+        setChatId(targetChatId);
+        setAutoWizardStage('syncing');
+        await finishCloudConnect(detectedToken, targetChatId, username || undefined);
+        setAutoWizardStage('done');
+        return;
+      }
+
+      if (username) {
+        setAutoWizardStage('waiting_start');
+        openTelegramAppDirect(username, 'sync');
+        onNotify(
+          'info',
+          `تم التقاط البوت @${username} تلقائياً! اضغط «ابدأ / Start» داخل تليجرام وسيكتمل الربط والمزامنة تلقائياً.`,
+        );
+        await startAutoPollForStart(detectedToken, username);
+        return;
+      }
+
+      setAutoWizardStage('idle');
+      setErrorMsg('افتح البوت الجديد في تليجرام واضغط «ابدأ / Start» ثم أعد المحاولة.');
+    } catch (err) {
+      setAutoWizardStage('idle');
+      setErrorMsg(
+        err instanceof Error ? err.message : 'تعذر التحقق من رمز البوت المكتشف تلقائياً.',
+      );
+    } finally {
+      autoWizardProcessingRef.current = false;
+    }
+  };
+
+  // Automatically read clipboard when user returns from @BotFather during the auto wizard
+  useEffect(() => {
+    if (autoWizardStage !== 'waiting_token') return;
+    const checkClipboard = () => {
+      if (autoWizardProcessingRef.current) return;
+      if (typeof navigator === 'undefined' || !navigator.clipboard?.readText) return;
+      void navigator.clipboard
+        .readText()
+        .then((text) => {
+          const found = extractBotTokenFromText(text);
+          if (found && !autoWizardProcessingRef.current) {
+            onNotify('info', 'تم التقاط رمز البوت تلقائياً — جارٍ الربط وتفعيل المزامنة...');
+            void runAutomatedLinkAndSync(found);
+          }
+        })
+        .catch(() => {
+          // Clipboard permission declined or unavailable; user can paste directly into field
+        });
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') checkClipboard();
+    };
+    window.addEventListener('focus', checkClipboard);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('focus', checkClipboard);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [autoWizardStage]);
+
+  const handleApproveAutoBotCreation = () => {
     setShowSetupForm(true);
     setShowCreateGuide(true);
     setErrorMsg(null);
+    setAutoWizardStage('waiting_token');
+    try {
+      void navigator.clipboard?.writeText(suggestedBot.username).catch(() => undefined);
+    } catch {
+      // ignore clipboard errors
+    }
     openTelegramAppDirect('BotFather', 'newbot');
     onNotify(
       'info',
-      'جارٍ فتح تطبيق تليجرام مباشرة على @BotFather — أرسل /newbot ثم الصق رمز البوت (Token) هنا.',
+      'تم فتح @BotFather داخل تليجرام ونسخ المعرّف المقترح. أنشئ البوت وانسخ رمز (Token) ثم عُد للتطبيق ليتم الربط والمزامنة تلقائياً.',
     );
+  };
+
+  const handleCancelAutoWizard = () => {
+    pollCancelRef.current = true;
+    setPollingChat(false);
+    autoWizardProcessingRef.current = false;
+    setAutoWizardStage('idle');
+  };
+
+  const handleOpenCreateBot = () => {
+    handleApproveAutoBotCreation();
   };
 
   const finishCloudConnect = async (
@@ -200,6 +556,9 @@ export function TelegramBackupCard({
       'المزامنة السحابية الأولى',
       { pinAsLatest: true, silent: true },
     );
+
+    const cleanPhone = toAsciiDigits(phoneInput).trim();
+    const keepPhone = savedConfig?.phoneNumber || (isValidTelegramPhone(cleanPhone) ? cleanPhone : null);
 
     const next: TelegramBackupConfig = {
       botToken: cleanToken,
@@ -218,9 +577,13 @@ export function TelegramBackupCard({
       lastSyncedChecksum: firstUpload.checksum,
       lastPinnedMessageId: firstUpload.pinned ? firstUpload.messageId : null,
       syncCount: (savedConfig?.syncCount ?? 0) + 1,
+      phoneNumber: keepPhone,
+      phoneVerified: savedConfig?.phoneVerified ?? false,
+      phoneVerifiedAt: savedConfig?.phoneVerifiedAt ?? null,
     };
     saveTelegramBackupConfig(next, scopeKey);
     setSavedConfig(next);
+    setAutoWizardStage('done');
     setShowSetupForm(false);
     setShowCreateGuide(false);
     setPendingBotUsername(null);
@@ -545,28 +908,186 @@ export function TelegramBackupCard({
         </div>
       </div>
 
-      {/* Primary CTA: Create Bot Inside Telegram */}
-      {!savedConfig && (
-        <div className="rounded-xl border border-sky-500/30 bg-sky-500/8 dark:bg-sky-950/25 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="space-y-0.5">
-            <p className="text-sm font-bold text-navy-900 dark:text-[#f4f1e8] flex items-center gap-1.5">
-              <Bot className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
-              <span>أنشئ بوت تليجرام خاصاً بحسابك</span>
-            </p>
-            <p className="text-xs text-slate-600 dark:text-[#a8b6c5] leading-relaxed">
-              يتم إنشاء البوت رسمياً داخل تليجرام عبر <span className="font-mono font-semibold">@BotFather</span> ليبقى ملكك وحدك، ثم يُربط تلقائياً بالمزامنة السحابية.
-            </p>
+      {/* Phone Number + Telegram Activation Code Verification Panel */}
+      <div className="rounded-xl border border-sky-500/30 bg-sky-500/8 dark:bg-sky-950/25 p-4 space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Phone className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
+            <div>
+              <p className="text-xs font-bold text-navy-900 dark:text-[#f4f1e8]">
+                تفعيل المزامنة السحابية برقم الهاتف وكود التفعيل
+              </p>
+              <p className="text-[11px] text-slate-600 dark:text-[#a8b6c5]">
+                يصلك إشعار كود التفعيل داخل تطبيق تليجرام مباشرة من تطبيق دفتر الديون الذكي.
+              </p>
+            </div>
+          </div>
+          {savedConfig?.phoneVerified && (
+            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              <span>موثّق ({savedConfig.phoneNumber})</span>
+            </span>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label
+              htmlFor={`tg-phone-${scopeKey ?? 'default'}`}
+              className="block text-xs font-semibold text-navy-900 dark:text-[#dfe6ee] mb-1.5"
+            >
+              رقم الهاتف
+            </label>
+            <div className="flex gap-2">
+              <input
+                id={`tg-phone-${scopeKey ?? 'default'}`}
+                type="tel"
+                dir="ltr"
+                value={phoneInput}
+                onChange={(e) => setPhoneInput(e.target.value)}
+                placeholder="+964 770 123 4567"
+                className="min-w-0 flex-1 px-3.5 py-2.5 rounded-xl bg-white dark:bg-navy-900 border border-[#d8d0bd] dark:border-navy-700 text-xs font-mono text-navy-900 dark:text-[#f4f1e8] focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500"
+              />
+              <button
+                type="button"
+                onClick={() => void handleSendActivationCode()}
+                disabled={busyAction !== null || otpCooldown > 0 || pollingChat}
+                className="btn-press inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold whitespace-nowrap transition-colors disabled:opacity-60"
+              >
+                {busyAction === 'send_otp' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Send className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {otpCooldown > 0 ? `إعادة (${otpCooldown}ث)` : 'إرسال كود التفعيل'}
+                </span>
+              </button>
+            </div>
           </div>
 
-          <button
-            type="button"
-            onClick={handleOpenCreateBot}
-            className="btn-press inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold transition-colors whitespace-nowrap shrink-0"
-          >
-            <Bot className="w-4 h-4" />
-            <span>إنشاء بوت داخل تليجرام</span>
-            <ExternalLink className="w-3.5 h-3.5" />
-          </button>
+          <div>
+            <label
+              htmlFor={`tg-otp-${scopeKey ?? 'default'}`}
+              className="block text-xs font-semibold text-navy-900 dark:text-[#dfe6ee] mb-1.5"
+            >
+              كود التفعيل
+            </label>
+            <div className="flex gap-2">
+              <input
+                id={`tg-otp-${scopeKey ?? 'default'}`}
+                type="text"
+                inputMode="numeric"
+                maxLength={6}
+                dir="ltr"
+                value={otpInput}
+                onChange={(e) =>
+                  setOtpInput(toAsciiDigits(e.target.value).replace(/[^\d]/g, '').slice(0, 6))
+                }
+                placeholder="6 أرقام"
+                className="min-w-0 flex-1 px-3.5 py-2.5 rounded-xl bg-white dark:bg-navy-900 border border-[#d8d0bd] dark:border-navy-700 text-sm font-mono font-bold tracking-widest text-center text-navy-900 dark:text-[#f4f1e8] focus:outline-none focus:ring-2 focus:ring-emerald-500/30 focus:border-emerald-500"
+              />
+              <button
+                type="button"
+                onClick={() => void handleVerifyActivationCode()}
+                disabled={busyAction !== null || !otpChallenge || otpInput.length !== 6}
+                className="btn-press inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold whitespace-nowrap transition-colors disabled:opacity-50"
+              >
+                {busyAction === 'verify_otp' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                )}
+                <span>تأكيد التفعيل</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {otpSentInfo && (
+          <p className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-500/10 border border-emerald-500/30 rounded-lg px-3 py-2">
+            {otpSentInfo}
+          </p>
+        )}
+      </div>
+
+      {/* Primary CTA: Approve Auto Bot Creation + Link + Sync */}
+      {!savedConfig && (
+        <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/8 dark:bg-emerald-950/20 p-4 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <p className="text-sm font-bold text-navy-900 dark:text-[#f4f1e8] flex items-center gap-1.5">
+                <Bot className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                <span>إنشاء بوت خاص بالحساب والربط والمزامنة تلقائياً</span>
+              </p>
+              <p className="text-xs text-slate-600 dark:text-[#a8b6c5] leading-relaxed">
+                بضغطة موافقة واحدة نفتح لك <span className="font-mono font-semibold">@BotFather</span> داخل تطبيق تليجرام مع نسخ المعرّف تلقائياً، وبمجرد عودتك ومعك رمز البوت نكمل التحقق والربط وأول مزامنة سحابية تلقائياً.
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleApproveAutoBotCreation}
+              className="btn-press inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-colors whitespace-nowrap shrink-0"
+            >
+              <CheckCircle2 className="w-4 h-4" />
+              <span>موافق — إنشاء وربط ومزامنة تلقائي</span>
+            </button>
+          </div>
+
+          {autoWizardStage !== 'idle' && autoWizardStage !== 'done' && (
+            <div className="rounded-xl bg-white dark:bg-navy-900 border border-emerald-500/30 p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-bold text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  <span>
+                    {autoWizardStage === 'waiting_token' &&
+                      'بانتظار عودتك من تليجرام ومعك رمز البوت (Token) ليتم التقاطه تلقائياً...'}
+                    {autoWizardStage === 'verifying_token' &&
+                      'تم التقاط الرمز! جارٍ التحقق من البوت الجديد...'}
+                    {autoWizardStage === 'waiting_start' &&
+                      'تم فتح البوت الجديد — اضغط «ابدأ / Start» ليكتمل الربط والمزامنة تلقائياً...'}
+                    {autoWizardStage === 'syncing' &&
+                      'جارٍ تفعيل المزامنة السحابية ورفع وتثبيت أول نسخة احتياطية...'}
+                  </span>
+                </p>
+                <button
+                  type="button"
+                  onClick={handleCancelAutoWizard}
+                  className="text-[11px] font-semibold text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 shrink-0"
+                >
+                  إيقاف
+                </button>
+              </div>
+              <div className="grid grid-cols-4 gap-1.5 text-[10px] font-semibold text-center">
+                {[
+                  { id: 'waiting_token', label: '1. إنشاء البوت' },
+                  { id: 'verifying_token', label: '2. التقاط الرمز' },
+                  { id: 'waiting_start', label: '3. ربط الحساب' },
+                  { id: 'syncing', label: '4. مزامنة تلقائية' },
+                ].map((step, idx) => {
+                  const order = ['waiting_token', 'verifying_token', 'waiting_start', 'syncing'];
+                  const currentIdx = order.indexOf(autoWizardStage);
+                  const done = idx < currentIdx;
+                  const active = idx === currentIdx;
+                  return (
+                    <div
+                      key={step.id}
+                      className={`py-1 rounded-lg border ${
+                        done
+                          ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-700 dark:text-emerald-300'
+                          : active
+                            ? 'bg-sky-500/15 border-sky-500/40 text-sky-700 dark:text-sky-300'
+                            : 'bg-[#faf8f2] dark:bg-navy-950 border-[#e4decf] dark:border-navy-700 text-slate-400 dark:text-slate-500'
+                      }`}
+                    >
+                      {step.label}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -958,7 +1479,18 @@ export function TelegramBackupCard({
                   dir="ltr"
                   autoComplete="off"
                   value={botToken}
-                  onChange={(e) => setBotToken(e.target.value)}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    const extracted = extractBotTokenFromText(raw);
+                    if (extracted) {
+                      setBotToken(extracted);
+                      if (autoWizardStage === 'waiting_token' && !autoWizardProcessingRef.current) {
+                        void runAutomatedLinkAndSync(extracted);
+                      }
+                    } else {
+                      setBotToken(raw);
+                    }
+                  }}
                   placeholder="123456789:AAH..."
                   className="w-full px-3.5 pl-10 py-2.5 rounded-xl bg-white dark:bg-navy-900 border border-[#d8d0bd] dark:border-navy-700 text-xs font-mono text-navy-900 dark:text-[#f4f1e8] focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500"
                 />
