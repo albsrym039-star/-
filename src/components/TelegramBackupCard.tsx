@@ -31,6 +31,7 @@ import {
   isValidTelegramBotToken,
   isValidTelegramChatId,
   loadTelegramBackupConfig,
+  openTelegramAppDirect,
   parseTelegramPairingCode,
   saveTelegramBackupConfig,
   sendTelegramTestMessage,
@@ -179,16 +180,10 @@ export function TelegramBackupCard({
     setShowSetupForm(true);
     setShowCreateGuide(true);
     setErrorMsg(null);
-    const link = document.createElement('a');
-    link.href = 'https://t.me/BotFather?start=newbot';
-    link.target = '_blank';
-    link.rel = 'noopener noreferrer';
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    openTelegramAppDirect('BotFather', 'newbot');
     onNotify(
       'info',
-      'تم فتح @BotFather في تليجرام — أرسل /newbot وأنشئ البوت ثم الصق رمز البوت (Token) هنا.',
+      'جارٍ فتح تطبيق تليجرام مباشرة على @BotFather — أرسل /newbot ثم الصق رمز البوت (Token) هنا.',
     );
   };
 
@@ -650,6 +645,17 @@ export function TelegramBackupCard({
               <span>إرسال PDF</span>
             </button>
 
+            {savedConfig.botUsername && (
+              <button
+                type="button"
+                onClick={() => openTelegramAppDirect(savedConfig.botUsername!)}
+                className="btn-press inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-xl text-xs font-bold border border-sky-500/35 bg-white dark:bg-navy-900 hover:bg-sky-500/10 text-sky-700 dark:text-sky-300 transition-colors"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>فتح البوت في تليجرام</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={handleCopyPairingCode}
@@ -891,15 +897,14 @@ export function TelegramBackupCard({
                   </p>
                 </div>
               </div>
-              <a
-                href={`https://t.me/${pendingBotUsername}?start=sync`}
-                target="_blank"
-                rel="noopener noreferrer"
+              <button
+                type="button"
+                onClick={() => openTelegramAppDirect(pendingBotUsername, 'sync')}
                 className="btn-press inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold whitespace-nowrap shrink-0"
               >
-                <span>فتح البوت الآن</span>
-                <ExternalLink className="w-3.5 h-3.5" />
-              </a>
+                <Send className="w-3.5 h-3.5" />
+                <span>فتح البوت في تليجرام</span>
+              </button>
             </div>
           )}
 

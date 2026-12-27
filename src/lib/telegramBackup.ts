@@ -1,3 +1,4 @@
+import { Capacitor } from '@capacitor/core';
 import type { LedgerDatabase } from '../types';
 import { computeLedgerChecksum } from './embeddedVault';
 import { formatDateTimeArabic, todayISO } from './format';
@@ -703,3 +704,54 @@ export function shouldRunAutoTelegramBackup(config: TelegramBackupConfig | null)
   const elapsedMs = Date.now() - lastMs;
   return elapsedMs >= config.autoBackupIntervalMinutes * 60 * 1000;
 }
+
+const USERNAME_SAFE_REGEX = /^[A-Za-z][A-Za-z0-9_]{2,31}$/;
+const START_PARAM_SAFE_REGEX = /^[A-Za-z0-9_-]{1,64}$/;
+
+/**
+ * Builds a native deep link that opens the installed Telegram app directly
+ * without passing through a browser page.
+ * - Android: intent:// with scheme=tg (works with official Telegram & Telegram X) + fallback URL.
+ * - iOS / Desktop: tg://resolve native scheme.
+ */
+export function buildTelegramAppLink(username: string, startParam?: string): string | null {
+  const cleanDomain = username.trim().replace(/^@+/, '');
+  if (!USERNAME_SAFE_REGEX.test(cleanDomain)) return null;
+
+  const cleanStart =
+    startParam && START_PARAM_SAFE_REGEX.test(startParam.trim()) ? startParam.trim() : '';
+  const query = cleanStart
+    ? `domain=${encodeURIComponent(cleanDomain)}&start=${encodeURIComponent(cleanStart)}`
+    : `domain=${encodeURIComponent(cleanDomain)}`;
+  const webFallback = cleanStart
+    ? `https://t.me/${encodeURIComponent(cleanDomain)}?start=${encodeURIComponent(cleanStart)}`
+    : `https://t.me/${encodeURIComponent(cleanDomain)}`;
+
+  const isAndroid =
+    typeof navigator !== 'undefined' &&
+    (Capacitor.getPlatform() === 'android' || /Android/i.test(navigator.userAgent));
+
+  if (isAndroid) {
+    return `intent://resolve?${query}#Intent;scheme=tg;S.browser_fallback_url=${encodeURIComponent(webFallback)};end;`;
+  }
+
+  return `tg://resolve?${query}`;
+}
+
+/**
+ * Launches the installed Telegram app directly using a self-targeted anchor click
+ * so no blank browser tab is opened.
+ */
+export function openTelegramAppDirect(username: string, startParam?: string): boolean {
+  const href = buildTelegramAppLink(username, startParam);
+  if (!href || typeof document === 'undefined') return false;
+  const link = document.createElement('a');
+  link.href = href;
+  link.target = '_self';
+  link.rel = 'noopener';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  return true;
+}
+
